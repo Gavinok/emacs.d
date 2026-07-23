@@ -717,4 +717,931 @@ WHERE type IN ('table', 'trigger') ORDER BY name"))))
   (let ((buzz-user-name "gavin"))
     (should (eq (buzz--author-face "claude") 'buzz-author-face))))
 
+;;;; Integration Test Helpers
+
+(defmacro buzz-test-with-channel (channel-name &rest body)
+  "Execute BODY with a temporary buzz database and open channel CHANNEL-NAME.
+Binds `db' to the database handle and `buf' to the channel buffer."
+  (declare (indent 1) (debug t))
+  (let ((db-file (gensym "db-file"))
+        (ch-name (gensym "ch-name")))
+    `(let* ((,db-file (make-temp-file "buzz-test" nil ".db"))
+            (,ch-name ,channel-name)
+            (buzz-database-file ,db-file)
+            (buzz--db nil)
+            (buzz-user-name "testuser")
+            (buzz-timestamp-format "%H:%M")
+            (db (buzz-db-open ,db-file))
+            buf)
+       (unwind-protect
+           (progn
+             (buzz-db-init db)
+             (buzz-db-create-channel db ,ch-name)
+             (setq buf (get-buffer-create (format "*buzz-test: #%s*" ,ch-name)))
+             (with-current-buffer buf
+               (buzz-mode)
+               (buzz--setup-buffer ,ch-name)
+               ,@body))
+         (when (buffer-live-p buf)
+           (with-current-buffer buf
+             (buzz--stop-polling))
+           (kill-buffer buf))
+         (buzz-db-close)
+         (delete-file ,db-file)
+         (when (file-exists-p (concat ,db-file "-wal"))
+           (delete-file (concat ,db-file "-wal")))
+         (when (file-exists-p (concat ,db-file "-shm"))
+           (delete-file (concat ,db-file "-shm")))))))
+
+;;;; Integration Tests
+
+(ert-deftest test-buzz-channel-lifecycle ()
+  "Create channel, open buffer, send message, verify in DB and buffer."
+  (buzz-test-with-channel "general"
+    ;; Buffer should be in buzz-mode
+    (should (derived-mode-p 'buzz-mode))
+    (should (equal buzz--channel-name "general"))
+    ;; Input marker should exist
+    (should (markerp buzz--input-marker))
+    (should (marker-position buzz--input-marker))
+    ;; Separator should exist
+    (should (buzz--find-separator))
+    ;; Type and send a message
+    (goto-char (point-max))
+    (insert "hello from test")
+    (buzz-send-input)
+    ;; Verify in DB
+    (let ((events (buzz-db-get-events db "general")))
+      (should (= (length events) 1))
+      (should (equal (buzz-event-body (car events)) "hello from test"))
+      (should (equal (buzz-event-author (car events)) "testuser")))
+    ;; Verify rendered in buffer
+    (should (string-match-p "hello from test"
+                            (buffer-substring-no-properties
+                             (point-min) (point-max))))))
+
+(ert-deftest test-buzz-multi-channel-isolation ()
+  "Verify messages in different channels don't leak between buffers."
+  (let* ((db-file (make-temp-file "buzz-test" nil ".db"))
+         (buzz-database-file db-file)
+         (buzz--db nil)
+         (buzz-user-name "testuser")
+         (buzz-timestamp-format "%H:%M")
+         (db (buzz-db-open db-file))
+         buf-a buf-b)
+    (unwind-protect
+        (progn
+          (buzz-db-init db)
+          (buzz-db-create-channel db "alpha")
+          (buzz-db-create-channel db "beta")
+          ;; Insert message in alpha
+          (buzz-db-insert-event db (buzz-event-create
+                                   :channel "alpha" :kind 'message
+                                   :author "testuser" :body "alpha-only"
+                                   :timestamp 1000.0))
+          ;; Insert message in beta
+          (buzz-db-insert-event db (buzz-event-create
+                                   :channel "beta" :kind 'message
+                                   :author "testuser" :body "beta-only"
+                                   :timestamp 2000.0))
+          ;; Open alpha buffer
+          (setq buf-a (get-buffer-create "*buzz-test: #alpha*"))
+          (with-current-buffer buf-a
+            (buzz-mode)
+            (buzz--setup-buffer "alpha")
+            (should (string-match-p "alpha-only"
+                                    (buffer-substring-no-properties
+                                     (point-min) (point-max))))
+            (should-not (string-match-p "beta-only"
+                                        (buffer-substring-no-properties
+                                         (point-min) (point-max)))))
+          ;; Open beta buffer
+          (setq buf-b (get-buffer-create "*buzz-test: #beta*"))
+          (with-current-buffer buf-b
+            (buzz-mode)
+            (buzz--setup-buffer "beta")
+            (should (string-match-p "beta-only"
+                                    (buffer-substring-no-properties
+                                     (point-min) (point-max))))
+            (should-not (string-match-p "alpha-only"
+                                        (buffer-substring-no-properties
+                                         (point-min) (point-max))))))
+      (when (buffer-live-p buf-a) (kill-buffer buf-a))
+      (when (buffer-live-p buf-b) (kill-buffer buf-b))
+      (buzz-db-close)
+      (delete-file db-file)
+      (when (file-exists-p (concat db-file "-wal"))
+        (delete-file (concat db-file "-wal")))
+      (when (file-exists-p (concat db-file "-shm"))
+        (delete-file (concat db-file "-shm"))))))
+
+(ert-deftest test-buzz-send-empty-message-rejected ()
+  "Verify sending empty message raises user-error."
+  (buzz-test-with-channel "general"
+    (goto-char (point-max))
+    ;; Don't insert anything, try to send
+    (should-error (buzz-send-input) :type 'user-error)))
+
+(ert-deftest test-buzz-send-whitespace-only-rejected ()
+  "Verify sending whitespace-only message raises user-error."
+  (buzz-test-with-channel "general"
+    (goto-char (point-max))
+    (insert "   \t  ")
+    (should-error (buzz-send-input) :type 'user-error)))
+
+(ert-deftest test-buzz-send-multiple-messages ()
+  "Verify sending multiple messages accumulates in DB and buffer."
+  (buzz-test-with-channel "general"
+    (dotimes (i 3)
+      (goto-char (point-max))
+      (insert (format "msg-%d" i))
+      (buzz-send-input))
+    ;; Verify DB
+    (let ((events (buzz-db-get-events db "general")))
+      (should (= (length events) 3))
+      (should (equal (buzz-event-body (nth 0 events)) "msg-0"))
+      (should (equal (buzz-event-body (nth 1 events)) "msg-1"))
+      (should (equal (buzz-event-body (nth 2 events)) "msg-2")))
+    ;; Verify all in buffer
+    (let ((content (buffer-substring-no-properties (point-min) (point-max))))
+      (should (string-match-p "msg-0" content))
+      (should (string-match-p "msg-1" content))
+      (should (string-match-p "msg-2" content)))))
+
+(ert-deftest test-buzz-last-event-id-tracks ()
+  "Verify buzz--last-event-id updates after sending."
+  (buzz-test-with-channel "general"
+    (should (= buzz--last-event-id 0))
+    (goto-char (point-max))
+    (insert "first")
+    (buzz-send-input)
+    (should (= buzz--last-event-id 1))
+    (goto-char (point-max))
+    (insert "second")
+    (buzz-send-input)
+    (should (= buzz--last-event-id 2))))
+
+(ert-deftest test-buzz-append-event ()
+  "Verify buzz--append-event inserts before separator."
+  (buzz-test-with-channel "general"
+    (let ((event (buzz-event-create
+                  :id 99
+                  :channel "general" :kind 'message
+                  :author "external" :body "external msg"
+                  :timestamp 5000.0)))
+      (buzz--append-event event)
+      ;; Should appear in buffer
+      (should (string-match-p "external msg"
+                              (buffer-substring-no-properties
+                               (point-min) (point-max))))
+      ;; last-event-id should update
+      (should (= buzz--last-event-id 99)))))
+
+(ert-deftest test-buzz-header-line-set ()
+  "Verify header-line-format is set to channel name."
+  (buzz-test-with-channel "dev"
+    (should (string-match-p "#dev" header-line-format))))
+
+(ert-deftest test-buzz-setup-buffer-with-topic ()
+  "Verify buffer shows topic when channel has one."
+  (let* ((db-file (make-temp-file "buzz-test" nil ".db"))
+         (buzz-database-file db-file)
+         (buzz--db nil)
+         (buzz-user-name "testuser")
+         (buzz-timestamp-format "%H:%M")
+         (db (buzz-db-open db-file))
+         buf)
+    (unwind-protect
+        (progn
+          (buzz-db-init db)
+          (buzz-db-create-channel db "topical" "Important topic")
+          (setq buf (get-buffer-create "*buzz-test: #topical*"))
+          (with-current-buffer buf
+            (buzz-mode)
+            (buzz--setup-buffer "topical")
+            (should (string-match-p "Important topic"
+                                    (buffer-substring-no-properties
+                                     (point-min) (point-max))))))
+      (when (buffer-live-p buf) (kill-buffer buf))
+      (buzz-db-close)
+      (delete-file db-file)
+      (when (file-exists-p (concat db-file "-wal"))
+        (delete-file (concat db-file "-wal")))
+      (when (file-exists-p (concat db-file "-shm"))
+        (delete-file (concat db-file "-shm"))))))
+
+(ert-deftest test-buzz-search-results ()
+  "Verify search returns matching events."
+  (buzz-test-with-channel "general"
+    ;; Insert some searchable messages
+    (buzz-db-insert-event db (buzz-event-create
+                              :channel "general" :kind 'message
+                              :author "gavin" :body "needle in haystack"
+                              :timestamp 1000.0))
+    (buzz-db-insert-event db (buzz-event-create
+                              :channel "general" :kind 'message
+                              :author "gavin" :body "hay only"
+                              :timestamp 2000.0))
+    (let ((results (buzz-db-search db "needle")))
+      (should (= (length results) 1))
+      (should (equal (buzz-event-body (car results)) "needle in haystack")))))
+
+;;;; Polling Tests
+
+(ert-deftest test-buzz-polling-picks-up-new-events ()
+  "Verify poll function renders events inserted directly into DB."
+  (buzz-test-with-channel "general"
+    ;; Send a message normally
+    (goto-char (point-max))
+    (insert "first msg")
+    (buzz-send-input)
+    (should (= buzz--last-event-id 1))
+    ;; Simulate external insert (another user/agent)
+    (buzz-db-insert-event db (buzz-event-create
+                              :channel "general" :kind 'message
+                              :author "other-user" :body "external msg"
+                              :timestamp (+ (float-time) 1)))
+    ;; Poll manually
+    (buzz--poll-for-updates (current-buffer))
+    ;; Should now appear in buffer
+    (should (= buzz--last-event-id 2))
+    (should (string-match-p "external msg"
+                            (buffer-substring-no-properties
+                             (point-min) (point-max))))))
+
+(ert-deftest test-buzz-polling-no-duplicates ()
+  "Verify polling doesn't re-render already-seen events."
+  (buzz-test-with-channel "general"
+    (buzz-db-insert-event db (buzz-event-create
+                              :channel "general" :kind 'message
+                              :author "gavin" :body "one-time msg"
+                              :timestamp 1000.0))
+    (buzz--poll-for-updates (current-buffer))
+    (let ((content-after-first (buffer-substring-no-properties
+                                (point-min) (point-max))))
+      ;; Poll again — no new events
+      (buzz--poll-for-updates (current-buffer))
+      (should (equal (buffer-substring-no-properties (point-min) (point-max))
+                     content-after-first)))))
+
+(ert-deftest test-buzz-polling-dead-buffer ()
+  "Verify poll gracefully handles killed buffer."
+  (buzz-test-with-channel "general"
+    (let ((buf (current-buffer)))
+      ;; Kill buffer then poll — should not error
+      (kill-buffer buf)
+      (buzz--poll-for-updates buf))))
+
+(ert-deftest test-buzz-start-stop-polling ()
+  "Verify polling timer lifecycle."
+  (buzz-test-with-channel "general"
+    (let ((buzz-poll-interval 10))
+      (buzz--start-polling)
+      (should (timerp buzz--poll-timer))
+      (buzz--stop-polling)
+      (should-not buzz--poll-timer))))
+
+(ert-deftest test-buzz-polling-zero-interval-disables ()
+  "Verify zero poll interval disables polling."
+  (buzz-test-with-channel "general"
+    (let ((buzz-poll-interval 0))
+      (buzz--start-polling)
+      (should-not buzz--poll-timer))))
+
+;;;; Project/Branch Mapping Tests
+
+(ert-deftest test-buzz-current-branch-in-git-repo ()
+  "Verify current-branch returns a string in a git repo."
+  (let ((default-directory (expand-file-name "~/.emacs.d/")))
+    (let ((branch (buzz--current-branch)))
+      ;; We're in a git repo (.emacs.d), so should get a branch
+      (should (stringp branch))
+      (should (not (string-empty-p branch))))))
+
+(ert-deftest test-buzz-current-branch-outside-git ()
+  "Verify current-branch returns nil outside git repo."
+  (let ((default-directory "/tmp/"))
+    (should-not (buzz--current-branch))))
+
+(ert-deftest test-buzz-project-channel-name ()
+  "Verify channel name derivation from project + branch."
+  ;; Mock by setting default-directory to this git repo
+  (let ((default-directory (expand-file-name "~/.emacs.d/")))
+    (let ((name (buzz--project-channel-name)))
+      (should (stringp name))
+      (should (not (string-empty-p name))))))
+
+;;;; Agent Integration Tests
+
+(ert-deftest test-buzz-agent-session-create ()
+  "Verify agent session creation with valid fields."
+  (let* ((participant (buzz-participant-create
+                       :id "claude"
+                       :display-name "Claude"
+                       :kind 'agent
+                       :created-at 1000.0))
+         (buf (get-buffer-create "*buzz-test-agent*"))
+         (session (unwind-protect
+                      (buzz-agent-session-create
+                       :participant participant
+                       :shell-buffer buf
+                       :channel "general")
+                    (kill-buffer buf))))
+    (should (buzz-agent-session-p session))
+    (should (equal (buzz-agent-session-channel session) "general"))
+    (should (eq (buzz-participant-kind
+                 (buzz-agent-session-participant session))
+                'agent))
+    (should (equal (buzz-agent-session-pending-text session) ""))))
+
+(ert-deftest test-buzz-agent-session-create-rejects-empty-channel ()
+  "Verify agent session rejects empty channel."
+  (let ((participant (buzz-participant-create
+                      :id "claude" :display-name "Claude"
+                      :kind 'agent :created-at 1000.0)))
+    (should-error (buzz-agent-session-create
+                   :participant participant
+                   :channel "")
+                  :type 'error)))
+
+(ert-deftest test-buzz-agent-session-create-rejects-bad-participant ()
+  "Verify agent session rejects non-participant."
+  (should-error (buzz-agent-session-create
+                 :participant "not-a-participant"
+                 :channel "general")
+                :type 'error))
+
+(ert-deftest test-buzz-agent-available-p-without-agent-shell ()
+  "Verify agent-available-p returns nil when agent-shell not loaded."
+  ;; In batch test mode, agent-shell is not loaded
+  (should-not (buzz--agent-available-p)))
+
+(ert-deftest test-buzz-agent-on-turn-complete ()
+  "Verify turn-complete flushes accumulated text as buzz event."
+  (buzz-test-with-channel "general"
+    (let* ((participant (buzz-participant-create
+                         :id "claude" :display-name "Claude"
+                         :kind 'agent :created-at 1000.0))
+           (session (buzz-agent-session-create
+                     :participant participant
+                     :channel "general")))
+      ;; Simulate accumulated agent text
+      (setf (buzz-agent-session-pending-text session) "Hello from Claude!")
+      ;; Fire turn-complete handler
+      (buzz--agent-on-turn-complete session (current-buffer))
+      ;; Pending text should be cleared
+      (should (equal (buzz-agent-session-pending-text session) ""))
+      ;; Event should be stored in DB
+      (let ((events (buzz-db-get-events db "general")))
+        (should (cl-find-if (lambda (e)
+                              (and (string= (buzz-event-author e) "claude")
+                                   (string= (buzz-event-body e) "Hello from Claude!")))
+                            events)))
+      ;; Should appear in buffer
+      (should (string-match-p "Hello from Claude!"
+                              (buffer-substring-no-properties
+                               (point-min) (point-max)))))))
+
+(ert-deftest test-buzz-agent-on-turn-complete-empty-text ()
+  "Verify turn-complete with empty text does not insert event."
+  (buzz-test-with-channel "general"
+    (let* ((participant (buzz-participant-create
+                         :id "claude" :display-name "Claude"
+                         :kind 'agent :created-at 1000.0))
+           (session (buzz-agent-session-create
+                     :participant participant
+                     :channel "general")))
+      (setf (buzz-agent-session-pending-text session) "   ")
+      (buzz--agent-on-turn-complete session (current-buffer))
+      (should (equal (buzz-agent-session-pending-text session) ""))
+      ;; No events inserted
+      (let ((events (buzz-db-get-events db "general")))
+        (should-not (cl-find-if (lambda (e)
+                                  (string= (buzz-event-author e) "claude"))
+                                events))))))
+
+(ert-deftest test-buzz-agent-on-turn-complete-dead-buffer ()
+  "Verify turn-complete gracefully handles killed buzz buffer."
+  (buzz-test-with-channel "general"
+    (let* ((participant (buzz-participant-create
+                         :id "claude" :display-name "Claude"
+                         :kind 'agent :created-at 1000.0))
+           (session (buzz-agent-session-create
+                     :participant participant
+                     :channel "general"))
+           (dead-buf (get-buffer-create "*buzz-test-dead*")))
+      (kill-buffer dead-buf)
+      (setf (buzz-agent-session-pending-text session) "Hello!")
+      ;; Should not error
+      (buzz--agent-on-turn-complete session dead-buf)
+      (should (equal (buzz-agent-session-pending-text session) "")))))
+
+(ert-deftest test-buzz-agent-on-shell-cleanup ()
+  "Verify shell cleanup inserts leave event and removes session."
+  (buzz-test-with-channel "general"
+    (let* ((participant (buzz-participant-create
+                         :id "claude" :display-name "Claude"
+                         :kind 'agent :created-at 1000.0))
+           (session (buzz-agent-session-create
+                     :participant participant
+                     :channel "general")))
+      (push session buzz--agents)
+      (should (= (length buzz--agents) 1))
+      ;; Simulate shell cleanup
+      (buzz--agent-on-shell-cleanup session (current-buffer))
+      ;; Session removed from agents list
+      (should (= (length buzz--agents) 0))
+      ;; Leave event in DB
+      (let ((events (buzz-db-get-events db "general")))
+        (should (cl-find-if (lambda (e)
+                              (and (string= (buzz-event-author e) "claude")
+                                   (eq (buzz-event-kind e) 'leave)))
+                            events)))
+      ;; Leave event rendered in buffer
+      (should (string-match-p "claude.*has left"
+                              (buffer-substring-no-properties
+                               (point-min) (point-max)))))))
+
+(ert-deftest test-buzz-parse-mentions-none ()
+  "Verify no mentions returns empty list."
+  (should (null (buzz--parse-mentions "hello world"))))
+
+(ert-deftest test-buzz-parse-mentions-single ()
+  "Verify single @mention is parsed."
+  (should (equal (buzz--parse-mentions "@Claude hello")
+                 '("Claude"))))
+
+(ert-deftest test-buzz-parse-mentions-multiple ()
+  "Verify multiple @mentions are parsed."
+  (should (equal (buzz--parse-mentions "@Claude @Gemini what do you think?")
+                 '("Claude" "Gemini"))))
+
+(ert-deftest test-buzz-parse-mentions-with-suffix ()
+  "Verify @name<N> suffix is parsed."
+  (should (equal (buzz--parse-mentions "@Claude<2> hello")
+                 '("Claude<2>"))))
+
+(ert-deftest test-buzz-parse-mentions-mixed ()
+  "Verify mix of suffixed and plain mentions."
+  (should (equal (buzz--parse-mentions "@Claude @Claude<2> discuss")
+                 '("Claude" "Claude<2>"))))
+
+(ert-deftest test-buzz-parse-mentions-in-middle ()
+  "Verify mention in middle of text."
+  (should (equal (buzz--parse-mentions "hey @Claude what's up?")
+                 '("Claude"))))
+
+(ert-deftest test-buzz-dispatch-with-mention-targets-only-mentioned ()
+  "Verify @mention limits dispatch to mentioned agent only."
+  (buzz-test-with-channel "general"
+    (let* ((dispatched-to nil)
+           (buf1 (get-buffer-create "*buzz-test-agent-a*"))
+           (buf2 (get-buffer-create "*buzz-test-agent-b*"))
+           (session1 (buzz-agent-session-create
+                      :participant (buzz-participant-create
+                                   :id "Claude" :display-name "Claude"
+                                   :kind 'agent :created-at 1000.0)
+                      :shell-buffer buf1
+                      :channel "general"))
+           (session2 (buzz-agent-session-create
+                      :participant (buzz-participant-create
+                                   :id "Gemini" :display-name "Gemini"
+                                   :kind 'agent :created-at 1000.0)
+                      :shell-buffer buf2
+                      :channel "general")))
+      (unwind-protect
+          (progn
+            (push session1 buzz--agents)
+            (push session2 buzz--agents)
+            (cl-letf (((symbol-function 'shell-maker-submit)
+                       (lambda (&rest _)
+                         (push (buffer-name (current-buffer)) dispatched-to))))
+              (buzz--dispatch-to-agents "general" "@Claude hello")
+              ;; Only Claude's buffer should have received dispatch
+              (should (= (length dispatched-to) 1))
+              (should (equal (car dispatched-to) "*buzz-test-agent-a*"))))
+        (kill-buffer buf1)
+        (kill-buffer buf2)))))
+
+(ert-deftest test-buzz-dispatch-no-mention-sends-to-all ()
+  "Verify no @mention dispatches to all agents."
+  (buzz-test-with-channel "general"
+    (let* ((dispatch-count 0)
+           (buf1 (get-buffer-create "*buzz-test-all-a*"))
+           (buf2 (get-buffer-create "*buzz-test-all-b*"))
+           (session1 (buzz-agent-session-create
+                      :participant (buzz-participant-create
+                                   :id "Claude" :display-name "Claude"
+                                   :kind 'agent :created-at 1000.0)
+                      :shell-buffer buf1
+                      :channel "general"))
+           (session2 (buzz-agent-session-create
+                      :participant (buzz-participant-create
+                                   :id "Gemini" :display-name "Gemini"
+                                   :kind 'agent :created-at 1000.0)
+                      :shell-buffer buf2
+                      :channel "general")))
+      (unwind-protect
+          (progn
+            (push session1 buzz--agents)
+            (push session2 buzz--agents)
+            (cl-letf (((symbol-function 'shell-maker-submit)
+                       (lambda (&rest _) (cl-incf dispatch-count))))
+              (buzz--dispatch-to-agents "general" "hello everyone")
+              (should (= dispatch-count 2))))
+        (kill-buffer buf1)
+        (kill-buffer buf2)))))
+
+(ert-deftest test-buzz-agent-turn-complete-chains-mentions ()
+  "Verify agent response with @mention dispatches to mentioned agent."
+  (buzz-test-with-channel "general"
+    (let* ((dispatched-to nil)
+           (buf1 (get-buffer-create "*buzz-test-chain-a*"))
+           (buf2 (get-buffer-create "*buzz-test-chain-b*"))
+           (session1 (buzz-agent-session-create
+                      :participant (buzz-participant-create
+                                   :id "Claude" :display-name "Claude"
+                                   :kind 'agent :created-at 1000.0)
+                      :shell-buffer buf1
+                      :channel "general"))
+           (session2 (buzz-agent-session-create
+                      :participant (buzz-participant-create
+                                   :id "Gemini" :display-name "Gemini"
+                                   :kind 'agent :created-at 1000.0)
+                      :shell-buffer buf2
+                      :channel "general")))
+      (unwind-protect
+          (progn
+            (push session1 buzz--agents)
+            (push session2 buzz--agents)
+            ;; Claude's response mentions Gemini
+            (setf (buzz-agent-session-pending-text session1)
+                  "I think @Gemini should weigh in")
+            (cl-letf (((symbol-function 'shell-maker-submit)
+                       (lambda (&rest _)
+                         (push (buffer-name (current-buffer)) dispatched-to))))
+              (buzz--agent-on-turn-complete session1 (current-buffer))
+              ;; Should have dispatched to Gemini's buffer
+              (should (= (length dispatched-to) 1))
+              (should (equal (car dispatched-to) "*buzz-test-chain-b*"))))
+        (kill-buffer buf1)
+        (kill-buffer buf2)))))
+
+(ert-deftest test-buzz-agent-turn-complete-no-mention-no-chain ()
+  "Verify agent response without @mention does not chain dispatch."
+  (buzz-test-with-channel "general"
+    (let* ((dispatch-count 0)
+           (buf1 (get-buffer-create "*buzz-test-nochain-a*"))
+           (session1 (buzz-agent-session-create
+                      :participant (buzz-participant-create
+                                   :id "Claude" :display-name "Claude"
+                                   :kind 'agent :created-at 1000.0)
+                      :shell-buffer buf1
+                      :channel "general")))
+      (unwind-protect
+          (progn
+            (push session1 buzz--agents)
+            (setf (buzz-agent-session-pending-text session1)
+                  "Just a plain response")
+            (cl-letf (((symbol-function 'shell-maker-submit)
+                       (lambda (&rest _) (cl-incf dispatch-count))))
+              (buzz--agent-on-turn-complete session1 (current-buffer))
+              ;; No mentions → no chained dispatch
+              (should (= dispatch-count 0))))
+        (kill-buffer buf1)))))
+
+(ert-deftest test-buzz-agent-context-prompt ()
+  "Verify context prompt includes channel messages and agent name."
+  (buzz-test-with-channel "general"
+    (buzz-db-insert-event db (buzz-event-create
+                              :channel "general" :kind 'message
+                              :author "gavin" :body "Hello agents"
+                              :timestamp 1000.0))
+    (buzz-db-insert-event db (buzz-event-create
+                              :channel "general" :kind 'message
+                              :author "other" :body "Hi there"
+                              :timestamp 2000.0))
+    (let ((prompt (buzz--agent-context-prompt "general" "Hello agents" "Claude")))
+      (should (stringp prompt))
+      (should (string-match-p "You are Claude" prompt))
+      (should (string-match-p "#general" prompt))
+      (should (string-match-p "Hello agents" prompt))
+      (should (string-match-p "Hi there" prompt))
+      (should (string-match-p "Be concise" prompt)))))
+
+(ert-deftest test-buzz-agent-dispatch-no-agents ()
+  "Verify dispatch with no agents is a no-op."
+  (buzz-test-with-channel "general"
+    ;; Should not error with empty agent list
+    (buzz--dispatch-to-agents "general" "Hello")))
+
+(ert-deftest test-buzz-agent-dispatch-skips-dead-buffers ()
+  "Verify dispatch skips agents with dead shell buffers."
+  (buzz-test-with-channel "general"
+    (let* ((participant (buzz-participant-create
+                         :id "claude" :display-name "Claude"
+                         :kind 'agent :created-at 1000.0))
+           (dead-buf (get-buffer-create "*buzz-test-dead-shell*"))
+           (session (buzz-agent-session-create
+                     :participant participant
+                     :shell-buffer dead-buf
+                     :channel "general")))
+      (kill-buffer dead-buf)
+      (push session buzz--agents)
+      ;; Should not error — dead buffer is skipped
+      (buzz--dispatch-to-agents "general" "Hello"))))
+
+(ert-deftest test-buzz-agent-dispatch-channel-isolation ()
+  "Verify dispatch only sends to agents in matching channel."
+  (buzz-test-with-channel "general"
+    (let* ((participant (buzz-participant-create
+                         :id "claude" :display-name "Claude"
+                         :kind 'agent :created-at 1000.0))
+           (dispatched nil)
+           (fake-buf (get-buffer-create "*buzz-test-fake-shell*"))
+           (session (buzz-agent-session-create
+                     :participant participant
+                     :shell-buffer fake-buf
+                     :channel "other-channel")))
+      (unwind-protect
+          (progn
+            (push session buzz--agents)
+            ;; Mock shell-maker-submit to track calls
+            (cl-letf (((symbol-function 'shell-maker-submit)
+                       (lambda (&rest _) (setq dispatched t))))
+              (buzz--dispatch-to-agents "general" "Hello")
+              ;; Agent is in "other-channel", should not be dispatched
+              (should-not dispatched)))
+        (when (buffer-live-p fake-buf)
+          (kill-buffer fake-buf))))))
+
+(ert-deftest test-buzz-send-input-dispatches-to-agents ()
+  "Verify sending a message dispatches to agents."
+  (buzz-test-with-channel "general"
+    (let* ((participant (buzz-participant-create
+                         :id "claude" :display-name "Claude"
+                         :kind 'agent :created-at 1000.0))
+           (dispatched-text nil)
+           (fake-buf (get-buffer-create "*buzz-test-fake-shell2*"))
+           (session (buzz-agent-session-create
+                     :participant participant
+                     :shell-buffer fake-buf
+                     :channel "general")))
+      (unwind-protect
+          (progn
+            (push session buzz--agents)
+            (cl-letf (((symbol-function 'shell-maker-submit)
+                       (lambda (&rest args)
+                         (setq dispatched-text (plist-get args :input)))))
+              (goto-char (point-max))
+              (insert "Hello agent!")
+              (buzz-send-input)
+              ;; Should have dispatched with full context (first message)
+              (should dispatched-text)
+              (should (string-match-p "#general" dispatched-text))
+              (should (string-match-p "Hello agent!" dispatched-text))))
+        (when (buffer-live-p fake-buf)
+          (kill-buffer fake-buf))))))
+
+(ert-deftest test-buzz-dispatch-sends-context-only-first-time ()
+  "Verify first dispatch sends full context, subsequent sends bare message."
+  (buzz-test-with-channel "general"
+    (let* ((participant (buzz-participant-create
+                         :id "claude" :display-name "Claude"
+                         :kind 'agent :created-at 1000.0))
+           (dispatched-texts nil)
+           (fake-buf (get-buffer-create "*buzz-test-fake-shell3*"))
+           (session (buzz-agent-session-create
+                     :participant participant
+                     :shell-buffer fake-buf
+                     :channel "general")))
+      (unwind-protect
+          (progn
+            (push session buzz--agents)
+            (cl-letf (((symbol-function 'shell-maker-submit)
+                       (lambda (&rest args)
+                         (push (plist-get args :input) dispatched-texts))))
+              ;; First dispatch — full context
+              (buzz--dispatch-to-agents "general" "first msg")
+              ;; Second dispatch — bare message
+              (buzz--dispatch-to-agents "general" "second msg")
+              (setq dispatched-texts (nreverse dispatched-texts))
+              ;; First should have full context
+              (should (string-match-p "Recent messages" (nth 0 dispatched-texts)))
+              (should (string-match-p "#general" (nth 0 dispatched-texts)))
+              ;; Second should be bare
+              (should-not (string-match-p "Recent messages" (nth 1 dispatched-texts)))
+              (should (string-match-p "second msg" (nth 1 dispatched-texts)))))
+        (when (buffer-live-p fake-buf)
+          (kill-buffer fake-buf))))))
+
+(ert-deftest test-buzz-agent-setup-capture-idempotent ()
+  "Verify capture setup only subscribes once even if called multiple times."
+  (buzz-test-with-channel "general"
+    (let* ((participant (buzz-participant-create
+                         :id "claude" :display-name "Claude"
+                         :kind 'agent :created-at 1000.0))
+           (session (buzz-agent-session-create
+                     :participant participant
+                     :channel "general"))
+           (subscribe-count 0))
+      ;; Mock agent-shell--state and acp-subscribe-to-notifications
+      (let ((fake-buf (get-buffer-create "*buzz-test-fake-agent*")))
+        (unwind-protect
+            (progn
+              (setf (buzz-agent-session-shell-buffer session) fake-buf)
+              (with-current-buffer fake-buf
+                (setq-local agent-shell--state
+                            (list (cons :client '((:notification-handlers))))))
+              (cl-letf (((symbol-function 'acp-subscribe-to-notifications)
+                         (lambda (&rest _) (cl-incf subscribe-count))))
+                ;; Call setup multiple times — should only subscribe once
+                (buzz--agent-setup-capture session)
+                (buzz--agent-setup-capture session)
+                (buzz--agent-setup-capture session)
+                (should (= subscribe-count 1))
+                (should (buzz-agent-session-capture-setup-p session))))
+          (kill-buffer fake-buf))))))
+
+(ert-deftest test-buzz-agent-default-name ()
+  "Verify default name extraction from config."
+  (should (equal (buzz--agent-default-name '((:mode-line-name . "Claude")))
+                 "Claude"))
+  (should (equal (buzz--agent-default-name '((:buffer-name . "Gemini")))
+                 "Gemini"))
+  (should (equal (buzz--agent-default-name '((:identifier . claude-code)))
+                 "claude-code"))
+  (should (equal (buzz--agent-default-name '()) "agent")))
+
+(ert-deftest test-buzz-agent-unique-name-no-conflict ()
+  "Verify unique name returns original when no conflict."
+  (buzz-test-with-channel "general"
+    (should (equal (buzz--agent-unique-name "Claude" "general") "Claude"))))
+
+(ert-deftest test-buzz-agent-unique-name-with-conflict ()
+  "Verify unique name appends suffix on conflict."
+  (buzz-test-with-channel "general"
+    (let* ((participant (buzz-participant-create
+                         :id "Claude" :display-name "Claude"
+                         :kind 'agent :created-at 1000.0))
+           (session (buzz-agent-session-create
+                     :participant participant
+                     :channel "general")))
+      (push session buzz--agents)
+      (should (equal (buzz--agent-unique-name "Claude" "general") "Claude<2>")))))
+
+(ert-deftest test-buzz-agent-unique-name-multiple-conflicts ()
+  "Verify unique name increments suffix correctly."
+  (buzz-test-with-channel "general"
+    (dolist (name '("Claude" "Claude<2>" "Claude<3>"))
+      (push (buzz-agent-session-create
+             :participant (buzz-participant-create
+                           :id name :display-name name
+                           :kind 'agent :created-at 1000.0)
+             :channel "general")
+            buzz--agents))
+    (should (equal (buzz--agent-unique-name "Claude" "general") "Claude<4>"))))
+
+(ert-deftest test-buzz-agent-unique-name-channel-isolation ()
+  "Verify unique name only considers agents in same channel."
+  (buzz-test-with-channel "general"
+    (push (buzz-agent-session-create
+           :participant (buzz-participant-create
+                         :id "Claude" :display-name "Claude"
+                         :kind 'agent :created-at 1000.0)
+           :channel "other-channel")
+          buzz--agents)
+    ;; "Claude" in other-channel should not conflict
+    (should (equal (buzz--agent-unique-name "Claude" "general") "Claude"))))
+
+(ert-deftest test-buzz-render-message-agent-has-shell-buffer-property ()
+  "Verify agent messages have buzz-agent-shell-buffer text property."
+  (buzz-test-with-channel "general"
+    (let* ((fake-buf (get-buffer-create "*buzz-test-agent-shell*"))
+           (participant (buzz-participant-create
+                         :id "Claude" :display-name "Claude"
+                         :kind 'agent :created-at 1000.0))
+           (session (buzz-agent-session-create
+                     :participant participant
+                     :shell-buffer fake-buf
+                     :channel "general")))
+      (unwind-protect
+          (progn
+            (push session buzz--agents)
+            (let* ((event (buzz-event-create
+                           :channel "general" :kind 'message
+                           :author "Claude" :body "agent response"
+                           :timestamp 1000.0))
+                   (rendered (buzz--render-message event)))
+              ;; Author should have shell-buffer property
+              (let ((author-pos (string-match "Claude" rendered)))
+                (should author-pos)
+                (should (eq (get-text-property author-pos
+                                               'buzz-agent-shell-buffer rendered)
+                            fake-buf)))
+              ;; Body should have shell-buffer property
+              (let ((body-pos (string-match "agent response" rendered)))
+                (should body-pos)
+                (should (eq (get-text-property body-pos
+                                               'buzz-agent-shell-buffer rendered)
+                            fake-buf)))))
+        (kill-buffer fake-buf)))))
+
+(ert-deftest test-buzz-render-message-human-no-shell-buffer-property ()
+  "Verify human messages do not have buzz-agent-shell-buffer property."
+  (buzz-test-with-channel "general"
+    (let* ((event (buzz-event-create
+                   :channel "general" :kind 'message
+                   :author "gavin" :body "human msg"
+                   :timestamp 1000.0))
+           (rendered (buzz--render-message event)))
+      (let ((author-pos (string-match "gavin" rendered)))
+        (should author-pos)
+        (should-not (get-text-property author-pos
+                                       'buzz-agent-shell-buffer rendered))))))
+
+(ert-deftest test-buzz-render-message-agent-uses-agent-face ()
+  "Verify agent author gets buzz-agent-face."
+  (buzz-test-with-channel "general"
+    (let* ((fake-buf (get-buffer-create "*buzz-test-agent-face*"))
+           (participant (buzz-participant-create
+                         :id "Claude" :display-name "Claude"
+                         :kind 'agent :created-at 1000.0))
+           (session (buzz-agent-session-create
+                     :participant participant
+                     :shell-buffer fake-buf
+                     :channel "general")))
+      (unwind-protect
+          (progn
+            (push session buzz--agents)
+            (let* ((event (buzz-event-create
+                           :channel "general" :kind 'message
+                           :author "Claude" :body "hi"
+                           :timestamp 1000.0))
+                   (rendered (buzz--render-message event))
+                   (author-pos (string-match "Claude" rendered)))
+              (should (eq (get-text-property author-pos 'face rendered)
+                          'buzz-agent-face))))
+        (kill-buffer fake-buf)))))
+
+(ert-deftest test-buzz-ret-in-input-area-sends ()
+  "Verify RET in input area sends message."
+  (buzz-test-with-channel "general"
+    (goto-char (point-max))
+    (insert "hello")
+    (buzz-ret)
+    (let ((events (buzz-db-get-events db "general")))
+      (should (cl-find-if (lambda (e)
+                            (equal (buzz-event-body e) "hello"))
+                          events)))))
+
+(ert-deftest test-buzz-ret-in-history-no-link ()
+  "Verify RET in history without link signals error."
+  (buzz-test-with-channel "general"
+    ;; Insert a human message so there's history
+    (buzz-db-insert-event db (buzz-event-create
+                              :channel "general" :kind 'message
+                              :author "gavin" :body "test"
+                              :timestamp 1000.0))
+    (buzz--poll-for-updates (current-buffer))
+    (goto-char (point-min))
+    (should-error (buzz-ret) :type 'user-error)))
+
+(ert-deftest test-buzz-follow-link-at-point ()
+  "Verify following agent link switches to shell buffer."
+  (buzz-test-with-channel "general"
+    (let* ((fake-buf (get-buffer-create "*buzz-test-follow-link*"))
+           (participant (buzz-participant-create
+                         :id "Claude" :display-name "Claude"
+                         :kind 'agent :created-at 1000.0))
+           (session (buzz-agent-session-create
+                     :participant participant
+                     :shell-buffer fake-buf
+                     :channel "general")))
+      (unwind-protect
+          (progn
+            (push session buzz--agents)
+            ;; Simulate agent turn-complete to render with properties
+            (setf (buzz-agent-session-pending-text session) "agent says hi")
+            (buzz--agent-on-turn-complete session (current-buffer))
+            ;; Find agent text in buffer
+            (goto-char (point-min))
+            (should (search-forward "agent says hi" nil t))
+            (goto-char (match-beginning 0))
+            ;; Should have the property
+            (should (eq (get-text-property (point) 'buzz-agent-shell-buffer)
+                        fake-buf)))
+        (kill-buffer fake-buf)))))
+
+(ert-deftest test-buzz-agent-cleanup-no-error-on-nil-buffer ()
+  "Verify agent cleanup handles nil shell buffer gracefully."
+  (let* ((participant (buzz-participant-create
+                       :id "claude" :display-name "Claude"
+                       :kind 'agent :created-at 1000.0))
+         (session (buzz-agent-session-create
+                   :participant participant
+                   :channel "general")))
+    ;; shell-buffer is nil — should not error
+    (buzz--agent-cleanup session)))
+
 ;;; buzz-test.el ends here
