@@ -585,4 +585,136 @@ WHERE type IN ('table', 'trigger') ORDER BY name"))))
       (should (eq (buzz-event-kind (nth 1 events)) 'message))
       (should (eq (buzz-event-kind (nth 2 events)) 'leave)))))
 
+;;;; Rendering Tests
+
+(ert-deftest test-buzz-format-timestamp ()
+  "Verify timestamp formatting produces expected output."
+  (let ((buzz-timestamp-format "%H:%M"))
+    (let ((result (buzz--format-timestamp 0.0)))
+      (should (stringp result))
+      ;; Should have timestamp face
+      (should (eq (get-text-property 0 'face result) 'buzz-timestamp-face)))))
+
+(ert-deftest test-buzz-format-timestamp-rejects-non-number ()
+  "Verify format-timestamp rejects non-number."
+  (should-error (buzz--format-timestamp "not-a-number")
+                :type 'wrong-type-argument))
+
+(ert-deftest test-buzz-render-message-event ()
+  "Verify message event renders with author and body."
+  (let ((buzz-user-name "other-user")
+        (buzz-timestamp-format "%H:%M"))
+    (let* ((event (buzz-event-create
+                   :channel "general" :kind 'message
+                   :author "gavin" :body "hello world"
+                   :timestamp 1000.0))
+           (result (buzz-render-event event)))
+      (should (stringp result))
+      (should (string-match-p "gavin" result))
+      (should (string-match-p "hello world" result))
+      (should (string-match-p "\n$" result)))))
+
+(ert-deftest test-buzz-render-message-self-face ()
+  "Verify current user's messages get self-face."
+  (let ((buzz-user-name "gavin")
+        (buzz-timestamp-format "%H:%M"))
+    (let* ((event (buzz-event-create
+                   :channel "general" :kind 'message
+                   :author "gavin" :body "my message"
+                   :timestamp 1000.0))
+           (result (buzz--render-message event)))
+      ;; Find author position and check face
+      (let ((author-pos (string-match "gavin" result)))
+        (should author-pos)
+        (should (eq (get-text-property author-pos 'face result)
+                    'buzz-self-face))))))
+
+(ert-deftest test-buzz-render-message-other-face ()
+  "Verify other user's messages get author-face."
+  (let ((buzz-user-name "not-gavin")
+        (buzz-timestamp-format "%H:%M"))
+    (let* ((event (buzz-event-create
+                   :channel "general" :kind 'message
+                   :author "gavin" :body "their message"
+                   :timestamp 1000.0))
+           (result (buzz--render-message event)))
+      (let ((author-pos (string-match "gavin" result)))
+        (should author-pos)
+        (should (eq (get-text-property author-pos 'face result)
+                    'buzz-author-face))))))
+
+(ert-deftest test-buzz-render-message-nil-body ()
+  "Verify message with nil body renders empty string for body."
+  (let ((buzz-timestamp-format "%H:%M"))
+    (let* ((event (buzz-event-create
+                   :channel "general" :kind 'message
+                   :author "gavin" :body nil
+                   :timestamp 1000.0))
+           (result (buzz--render-message event)))
+      (should (stringp result))
+      (should (string-match-p "gavin" result)))))
+
+(ert-deftest test-buzz-render-join-event ()
+  "Verify join event renders as system message."
+  (let ((buzz-timestamp-format "%H:%M"))
+    (let* ((event (buzz-event-create
+                   :channel "general" :kind 'join
+                   :author "gavin" :timestamp 1000.0))
+           (result (buzz-render-event event)))
+      (should (stringp result))
+      (should (string-match-p "gavin" result))
+      (should (string-match-p "has joined" result))
+      ;; Whole string should have system face
+      (should (eq (get-text-property 0 'face result) 'buzz-system-face)))))
+
+(ert-deftest test-buzz-render-leave-event ()
+  "Verify leave event renders correctly."
+  (let ((buzz-timestamp-format "%H:%M"))
+    (let* ((event (buzz-event-create
+                   :channel "general" :kind 'leave
+                   :author "gavin" :timestamp 1000.0))
+           (result (buzz-render-event event)))
+      (should (string-match-p "has left" result)))))
+
+(ert-deftest test-buzz-render-topic-event ()
+  "Verify topic event renders with topic text."
+  (let ((buzz-timestamp-format "%H:%M"))
+    (let* ((event (buzz-event-create
+                   :channel "general" :kind 'topic
+                   :author "gavin" :body "New topic!"
+                   :timestamp 1000.0))
+           (result (buzz-render-event event)))
+      (should (string-match-p "set topic" result))
+      (should (string-match-p "New topic!" result)))))
+
+(ert-deftest test-buzz-render-event-rejects-non-event ()
+  "Verify render-event rejects non-event."
+  (should-error (buzz-render-event "not-an-event")
+                :type 'wrong-type-argument))
+
+(ert-deftest test-buzz-render-message-rejects-non-message-kind ()
+  "Verify render-message asserts message kind."
+  (let ((event (buzz-event-create
+                :channel "general" :kind 'join
+                :author "gavin" :timestamp 1000.0)))
+    (should-error (buzz--render-message event) :type 'error)))
+
+(ert-deftest test-buzz-render-separator ()
+  "Verify separator line has correct properties."
+  (let ((sep (buzz--render-separator)))
+    (should (stringp sep))
+    (should (string-match-p "─" sep))
+    (should (eq (get-text-property 0 'face sep) 'buzz-separator-face))
+    (should (get-text-property 0 'buzz-separator sep))))
+
+(ert-deftest test-buzz-author-face-self ()
+  "Verify author-face returns self-face for current user."
+  (let ((buzz-user-name "gavin"))
+    (should (eq (buzz--author-face "gavin") 'buzz-self-face))))
+
+(ert-deftest test-buzz-author-face-other ()
+  "Verify author-face returns author-face for other users."
+  (let ((buzz-user-name "gavin"))
+    (should (eq (buzz--author-face "claude") 'buzz-author-face))))
+
 ;;; buzz-test.el ends here

@@ -167,6 +167,38 @@ ARGS are keyword arguments: :name, :topic, :buffer, :project-root,
       (cl-check-type p buzz-participant))
     c))
 
+;;;; Faces
+
+(defface buzz-author-face
+  '((t :inherit font-lock-keyword-face :weight bold))
+  "Face for message author names."
+  :group 'buzz)
+
+(defface buzz-self-face
+  '((t :inherit font-lock-function-name-face :weight bold))
+  "Face for current user's name in messages."
+  :group 'buzz)
+
+(defface buzz-agent-face
+  '((t :inherit font-lock-type-face :weight bold))
+  "Face for agent author names."
+  :group 'buzz)
+
+(defface buzz-timestamp-face
+  '((t :inherit font-lock-comment-face))
+  "Face for message timestamps."
+  :group 'buzz)
+
+(defface buzz-system-face
+  '((t :inherit font-lock-comment-face :slant italic))
+  "Face for system events (join, leave, topic)."
+  :group 'buzz)
+
+(defface buzz-separator-face
+  '((t :inherit font-lock-comment-delimiter-face))
+  "Face for input separator line."
+  :group 'buzz)
+
 ;;;; Identity
 
 (defun buzz-current-participant ()
@@ -419,6 +451,67 @@ FROM channel_participants WHERE channel = ?"
   (cl-check-type topic string)
   (sqlite-execute db "UPDATE channels SET topic = ? WHERE name = ?"
                   (list topic channel-name)))
+
+;;;; Message Rendering
+
+(defun buzz--format-timestamp (timestamp)
+  "Format TIMESTAMP (a float-time number) for display."
+  (cl-check-type timestamp number)
+  (propertize (format-time-string buzz-timestamp-format
+                                  (seconds-to-time timestamp))
+              'face 'buzz-timestamp-face))
+
+(defun buzz--author-face (author)
+  "Return appropriate face for AUTHOR string."
+  (cl-check-type author string)
+  (cond
+   ((string= author buzz-user-name) 'buzz-self-face)
+   (t 'buzz-author-face)))
+
+(defun buzz--render-message (event)
+  "Render a message EVENT into a formatted string.
+Returns string with text properties applied."
+  (cl-check-type event buzz-event)
+  (cl-assert (eq (buzz-event-kind event) 'message) nil
+             "Expected message event, got %s" (buzz-event-kind event))
+  (let ((ts (buzz--format-timestamp (buzz-event-timestamp event)))
+        (author (propertize (buzz-event-author event)
+                            'face (buzz--author-face (buzz-event-author event))))
+        (body (or (buzz-event-body event) "")))
+    (format "%s <%s> %s\n" ts author body)))
+
+(defun buzz--render-system-event (event)
+  "Render a system EVENT (join/leave/topic) into a formatted string."
+  (cl-check-type event buzz-event)
+  (let ((ts (buzz--format-timestamp (buzz-event-timestamp event)))
+        (kind (buzz-event-kind event))
+        (author (buzz-event-author event)))
+    (propertize
+     (format "%s *** %s %s\n"
+             ts
+             author
+             (pcase kind
+               ('join "has joined")
+               ('leave "has left")
+               ('topic (format "set topic: %s" (or (buzz-event-body event) "")))
+               (_ (format "(%s)" kind))))
+     'face 'buzz-system-face)))
+
+(defun buzz-render-event (event)
+  "Render buzz-event EVENT into a formatted string.
+Dispatches on event kind to appropriate renderer."
+  (cl-check-type event buzz-event)
+  (pcase (buzz-event-kind event)
+    ('message (buzz--render-message event))
+    ((or 'join 'leave 'topic 'reaction)
+     (buzz--render-system-event event))
+    (kind (error "Unknown event kind: %s" kind))))
+
+(defun buzz--render-separator ()
+  "Return separator line string."
+  (propertize (concat (make-string 40 ?─) "\n")
+              'face 'buzz-separator-face
+              'buzz-separator t))
 
 (provide 'buzz)
 ;;; buzz.el ends here
