@@ -30,6 +30,17 @@
 ;; Emacs-native equivalents: SQLite instead of Postgres+Redis, Emacs
 ;; buffers instead of Tauri/Flutter clients.
 
+;;; Ideas:
+
+;; I was thinking we could implement the following
+;; - [ ] Allow existing agent shells to join a session
+;; - [ ] Allow the deletion of shells
+;; - [ ] Allow the use of gptel?
+;; - [ ] reuse irc backend?
+;; - [ ] for readability print as:
+;; Name time
+;; <response-here>
+;; - [ ] reuse agent-shell and shell makers markdown rendering
 ;;; Code:
 
 (require 'cl-lib)
@@ -197,6 +208,11 @@ ARGS are keyword arguments: :name, :topic, :buffer, :project-root,
 (defface buzz-separator-face
   '((t :inherit font-lock-comment-delimiter-face))
   "Face for input separator line."
+  :group 'buzz)
+
+(defface buzz-permission-face
+  '((t :inherit (warning)))
+  "Face for permission request events."
   :group 'buzz)
 
 ;;;; Identity
@@ -511,7 +527,7 @@ to the agent's shell buffer via `buzz-follow-link-at-point'."
                               'keymap buzz-agent-link-map)))
         (setq author (apply #'propertize author link-props))
         (setq body (apply #'propertize body link-props))))
-    (format "%s <%s> %s\n" ts author body)))
+    (format "<%s> %s\n %s\n" ts author body)))
 
 (defun buzz--render-system-event (event)
   "Render a system EVENT (join/leave/topic) into a formatted string."
@@ -539,6 +555,38 @@ Dispatches on event kind to appropriate renderer."
     ((or 'join 'leave 'topic 'reaction)
      (buzz--render-system-event event))
     (kind (error "Unknown event kind: %s" kind))))
+
+(defun buzz--render-permission-event (agent-name title shell-buffer timestamp)
+  "Render a permission request from AGENT-NAME with TITLE.
+SHELL-BUFFER is the agent's shell buffer for navigation.
+TIMESTAMP is float-time."
+  (let* ((ts (buzz--format-timestamp timestamp))
+         (desc (format "%s requests permission: %s" agent-name (or title "unknown")))
+         (link-props (list 'buzz-agent-shell-buffer shell-buffer
+                           'mouse-face 'highlight
+                           'pointer 'hand
+                           'help-echo "mouse-1/RET: review permission in agent shell"
+                           'keymap buzz-agent-link-map)))
+    (concat ts " "
+            (apply #'propertize
+                   (format "*** %s" desc)
+                   'face 'buzz-permission-face
+                   'read-only t
+                   link-props)
+            "\n")))
+
+(defun buzz--insert-permission-event (agent-name title shell-buffer)
+  "Insert a permission notification into the buzz buffer.
+AGENT-NAME is the requesting agent, TITLE describes the permission,
+SHELL-BUFFER is the target for navigation."
+  (buzz--assert-buzz-mode)
+  (let ((inhibit-read-only t))
+    (save-excursion
+      (let ((sep-pos (buzz--find-separator)))
+        (cl-assert sep-pos nil "No separator found in buzz buffer")
+        (goto-char sep-pos)
+        (insert (buzz--render-permission-event
+                 agent-name title shell-buffer (float-time)))))))
 
 (defun buzz--render-separator ()
   "Return separator line string."
@@ -893,7 +941,7 @@ Called by the poll timer."
                                default-directory)))
     (when (and (executable-find "git")
                (= 0 (call-process "git" nil nil nil
-                                   "rev-parse" "--is-inside-work-tree")))
+                                  "rev-parse" "--is-inside-work-tree")))
       (string-trim
        (with-output-to-string
          (call-process "git" nil standard-output nil
@@ -946,6 +994,7 @@ Returns a string like \"project-name/branch\" or just \"project-name\"."
   (channel nil :type string :read-only t)
   (turn-complete-token nil :type (or null integer))
   (clean-up-token nil :type (or null integer))
+  (permission-request-token nil :type (or null integer))
   (pending-text "" :type string)
   (prompted-p nil :type boolean)
   (capture-setup-p nil :type boolean))
@@ -1047,6 +1096,10 @@ Inserts a leave event and removes SESSION from BUZZ-BUF's agent list."
         (with-current-buffer buf
           (agent-shell-unsubscribe :subscription token))))
     (when-let ((token (buzz-agent-session-clean-up-token session)))
+      (ignore-errors
+        (with-current-buffer buf
+          (agent-shell-unsubscribe :subscription token))))
+    (when-let ((token (buzz-agent-session-permission-request-token session)))
       (ignore-errors
         (with-current-buffer buf
           (agent-shell-unsubscribe :subscription token))))
@@ -1165,9 +1218,14 @@ name (defaulting to the agent type), and starts it in the background."
          (agent-name (buzz--agent-unique-name agent-name buzz--channel-name))
          (channel buzz--channel-name)
          (buzz-buf (current-buffer))
-         (shell-buf (agent-shell--start :config config
-                                        :no-focus t
-                                        :new-session t))
+         (shell-buf (let ((agent-shell-buffer-name-format (lambda (a-name p-name)
+                                                            (format "%s: %s Agent @ %s"
+                                                                    agent-name
+                                                                    a-name
+                                                                    p-name))))
+                      (agent-shell--start :config config
+                                          :no-focus t
+                                          :new-session t)))
          (participant (buzz-participant-create
                        :id agent-name
                        :display-name agent-name
@@ -1210,6 +1268,18 @@ name (defaulting to the agent type), and starts it in the background."
            :event 'clean-up
            :on-event (lambda (_event)
                        (buzz--agent-on-shell-cleanup session buzz-buf))))
+    ;; Surface permission requests in buzz channel
+    (setf (buzz-agent-session-permission-request-token session)
+          (agent-shell-subscribe-to
+           :shell-buffer shell-buf
+           :event 'permission-request
+           :on-event (lambda (event)
+                       (when (buffer-live-p buzz-buf)
+                         (with-current-buffer buzz-buf
+                           (let* ((tool-call (alist-get :tool-call (cdr event)))
+                                  (title (alist-get :title tool-call)))
+                             (buzz--insert-permission-event
+                              agent-name title shell-buf)))))))
     (message "Invited %s to #%s" agent-name channel)))
 
 (provide 'buzz)
