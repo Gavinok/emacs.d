@@ -177,5 +177,248 @@ ARGS are keyword arguments: :name, :topic, :buffer, :project-root,
    :kind 'human
    :created-at (float-time)))
 
+;;;; SQLite Schema & Database
+
+(defconst buzz--schema-statements
+  '("CREATE TABLE IF NOT EXISTS events (
+  id        INTEGER PRIMARY KEY AUTOINCREMENT,
+  channel   TEXT    NOT NULL,
+  kind      TEXT    NOT NULL,
+  author    TEXT    NOT NULL,
+  body      TEXT,
+  parent_id INTEGER REFERENCES events(id),
+  timestamp REAL    NOT NULL,
+  signature TEXT)"
+
+    "CREATE INDEX IF NOT EXISTS idx_events_channel
+  ON events(channel, timestamp)"
+
+    "CREATE INDEX IF NOT EXISTS idx_events_author
+  ON events(author)"
+
+    "CREATE VIRTUAL TABLE IF NOT EXISTS events_fts USING fts5(
+  body, content='events', content_rowid='id')"
+
+    "CREATE TRIGGER IF NOT EXISTS events_ai AFTER INSERT ON events BEGIN
+  INSERT INTO events_fts(rowid, body) VALUES (new.id, new.body);
+END"
+
+    "CREATE TABLE IF NOT EXISTS channels (
+  name       TEXT PRIMARY KEY,
+  topic      TEXT DEFAULT '',
+  project_root TEXT,
+  branch     TEXT,
+  created_at REAL NOT NULL)"
+
+    "CREATE TABLE IF NOT EXISTS channel_participants (
+  channel        TEXT NOT NULL REFERENCES channels(name),
+  participant_id TEXT NOT NULL,
+  display_name   TEXT NOT NULL,
+  kind           TEXT NOT NULL DEFAULT 'human',
+  joined_at      REAL NOT NULL,
+  PRIMARY KEY (channel, participant_id))")
+  "SQL statements to initialize the buzz database schema.")
+
+(defun buzz--assert-db (db)
+  "Assert that DB is a live sqlite handle."
+  (cl-assert (sqlitep db) nil "Expected a sqlite handle, got %S" db))
+
+(defun buzz-db-open (&optional file)
+  "Open the buzz SQLite database at FILE.
+FILE defaults to `buzz-database-file'.  Stores handle in `buzz--db'
+and returns it."
+  (let ((path (or file buzz-database-file)))
+    (cl-check-type path string)
+    (setq buzz--db (sqlite-open path))
+    (buzz--assert-db buzz--db)
+    ;; Enable WAL mode for concurrent readers
+    (sqlite-execute buzz--db "PRAGMA journal_mode=WAL")
+    (sqlite-execute buzz--db "PRAGMA foreign_keys=ON")
+    buzz--db))
+
+(defun buzz-db-close ()
+  "Close the buzz database if open."
+  (when (and buzz--db (sqlitep buzz--db))
+    (sqlite-close buzz--db)
+    (setq buzz--db nil)))
+
+(defun buzz-db-init (db)
+  "Initialize DB with the buzz schema.
+Creates tables, indexes, FTS virtual table, and triggers."
+  (buzz--assert-db db)
+  (dolist (stmt buzz--schema-statements)
+    (sqlite-execute db stmt)))
+
+;;;; Event Store
+
+(defun buzz-db-insert-event (db event)
+  "Insert buzz-event EVENT into DB.
+Returns the new row id."
+  (buzz--assert-db db)
+  (cl-check-type event buzz-event)
+  (cl-assert (buzz-event-channel event) nil "Event must have a channel")
+  (cl-assert (buzz-event-author event) nil "Event must have an author")
+  (cl-check-type (buzz-event-kind event) buzz-event-kind)
+  (sqlite-execute db
+                  "INSERT INTO events (channel, kind, author, body, parent_id, timestamp, signature)
+VALUES (?, ?, ?, ?, ?, ?, ?)"
+                  (list (buzz-event-channel event)
+                        (symbol-name (buzz-event-kind event))
+                        (buzz-event-author event)
+                        (buzz-event-body event)
+                        (buzz-event-parent-id event)
+                        (buzz-event-timestamp event)
+                        (buzz-event-signature event)))
+  (caar (sqlite-select db "SELECT last_insert_rowid()")))
+
+(defun buzz--row-to-event (row)
+  "Convert a database ROW (list) to a `buzz-event'.
+ROW is (id channel kind author body parent_id timestamp signature)."
+  (cl-assert (= (length row) 8) nil
+             "Expected 8 columns in event row, got %d" (length row))
+  (buzz-event-create
+   :id (nth 0 row)
+   :channel (nth 1 row)
+   :kind (intern (nth 2 row))
+   :author (nth 3 row)
+   :body (nth 4 row)
+   :parent-id (nth 5 row)
+   :timestamp (nth 6 row)
+   :signature (nth 7 row)))
+
+(defun buzz-db-get-events (db channel &optional limit offset)
+  "Retrieve events for CHANNEL from DB.
+Returns list of `buzz-event' structs ordered by timestamp ascending.
+LIMIT defaults to `buzz-default-history-count'.  OFFSET defaults to 0."
+  (buzz--assert-db db)
+  (cl-check-type channel string)
+  (let* ((lim (or limit buzz-default-history-count))
+         (off (or offset 0))
+         (rows (sqlite-select db
+                              "SELECT id, channel, kind, author, body, parent_id, timestamp, signature
+FROM events WHERE channel = ? ORDER BY timestamp ASC LIMIT ? OFFSET ?"
+                              (list channel lim off))))
+    (cl-check-type lim integer)
+    (cl-check-type off integer)
+    (mapcar #'buzz--row-to-event rows)))
+
+(defun buzz-db-get-events-after (db channel after-id)
+  "Retrieve events for CHANNEL with id > AFTER-ID.
+Returns list of `buzz-event' structs ordered by timestamp ascending."
+  (buzz--assert-db db)
+  (cl-check-type channel string)
+  (cl-check-type after-id integer)
+  (let ((rows (sqlite-select db
+                             "SELECT id, channel, kind, author, body, parent_id, timestamp, signature
+FROM events WHERE channel = ? AND id > ? ORDER BY timestamp ASC"
+                             (list channel after-id))))
+    (mapcar #'buzz--row-to-event rows)))
+
+(defun buzz-db-search (db query &optional channel)
+  "Full-text search for QUERY across events in DB.
+Optionally restrict results to CHANNEL.
+Returns list of `buzz-event' structs."
+  (buzz--assert-db db)
+  (cl-check-type query string)
+  (cl-assert (not (string-empty-p query)) nil "Search query must be non-empty")
+  (when channel
+    (cl-check-type channel string))
+  (let ((rows (if channel
+                  (sqlite-select db
+                                 "SELECT e.id, e.channel, e.kind, e.author, e.body,
+       e.parent_id, e.timestamp, e.signature
+FROM events_fts f JOIN events e ON f.rowid = e.id
+WHERE events_fts MATCH ? AND e.channel = ?
+ORDER BY e.timestamp DESC"
+                                 (list query channel))
+                (sqlite-select db
+                               "SELECT e.id, e.channel, e.kind, e.author, e.body,
+       e.parent_id, e.timestamp, e.signature
+FROM events_fts f JOIN events e ON f.rowid = e.id
+WHERE events_fts MATCH ?
+ORDER BY e.timestamp DESC"
+                               (list query)))))
+    (mapcar #'buzz--row-to-event rows)))
+
+;;;; Channel Database Operations
+
+(defun buzz-db-create-channel (db name &optional topic project-root branch)
+  "Create a new channel with NAME in DB.
+Optional TOPIC, PROJECT-ROOT, and BRANCH metadata."
+  (buzz--assert-db db)
+  (cl-check-type name string)
+  (cl-assert (not (string-empty-p name)) nil "Channel name must be non-empty")
+  (when topic (cl-check-type topic string))
+  (when project-root (cl-check-type project-root string))
+  (when branch (cl-check-type branch string))
+  (sqlite-execute db
+                  "INSERT INTO channels (name, topic, project_root, branch, created_at)
+VALUES (?, ?, ?, ?, ?)"
+                  (list name
+                        (or topic "")
+                        project-root
+                        branch
+                        (float-time))))
+
+(defun buzz-db-list-channels (db)
+  "Return list of channel name strings from DB."
+  (buzz--assert-db db)
+  (mapcar #'car (sqlite-select db "SELECT name FROM channels ORDER BY name")))
+
+(defun buzz-db-get-channel (db name)
+  "Retrieve channel metadata for NAME from DB.
+Returns a `buzz-channel' struct or nil."
+  (buzz--assert-db db)
+  (cl-check-type name string)
+  (let ((row (car (sqlite-select db
+                                 "SELECT name, topic, project_root, branch
+FROM channels WHERE name = ?"
+                                 (list name)))))
+    (when row
+      (buzz-channel-create
+       :name (nth 0 row)
+       :topic (or (nth 1 row) "")
+       :project-root (nth 2 row)
+       :branch (nth 3 row)))))
+
+(defun buzz-db-add-participant (db channel-name participant)
+  "Add PARTICIPANT to channel CHANNEL-NAME in DB."
+  (buzz--assert-db db)
+  (cl-check-type channel-name string)
+  (cl-check-type participant buzz-participant)
+  (sqlite-execute db
+                  "INSERT OR IGNORE INTO channel_participants
+(channel, participant_id, display_name, kind, joined_at)
+VALUES (?, ?, ?, ?, ?)"
+                  (list channel-name
+                        (buzz-participant-id participant)
+                        (buzz-participant-display-name participant)
+                        (symbol-name (buzz-participant-kind participant))
+                        (buzz-participant-created-at participant))))
+
+(defun buzz-db-get-participants (db channel-name)
+  "Return list of `buzz-participant' structs for CHANNEL-NAME from DB."
+  (buzz--assert-db db)
+  (cl-check-type channel-name string)
+  (let ((rows (sqlite-select db
+                             "SELECT participant_id, display_name, kind, joined_at
+FROM channel_participants WHERE channel = ?"
+                             (list channel-name))))
+    (mapcar (lambda (row)
+              (buzz-participant-create
+               :id (nth 0 row)
+               :display-name (nth 1 row)
+               :kind (intern (nth 2 row))
+               :created-at (nth 3 row)))
+            rows)))
+
+(defun buzz-db-update-channel-topic (db channel-name topic)
+  "Update TOPIC for channel CHANNEL-NAME in DB."
+  (buzz--assert-db db)
+  (cl-check-type channel-name string)
+  (cl-check-type topic string)
+  (sqlite-execute db "UPDATE channels SET topic = ? WHERE name = ?"
+                  (list topic channel-name)))
+
 (provide 'buzz)
 ;;; buzz.el ends here
