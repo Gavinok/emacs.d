@@ -1644,4 +1644,232 @@ Binds `db' to the database handle and `buf' to the channel buffer."
     ;; shell-buffer is nil — should not error
     (buzz--agent-cleanup session)))
 
+;;;; Permission Event Tests
+
+(ert-deftest test-buzz-render-permission-event ()
+  "Verify permission event renders with correct format, face, and properties."
+  (let ((buzz-timestamp-format "%H:%M")
+        (fake-buf (get-buffer-create "*buzz-test-perm-shell*")))
+    (unwind-protect
+        (let ((result (buzz--render-permission-event
+                       "Claude" "Read file /tmp/foo" fake-buf 1000.0)))
+          (should (stringp result))
+          (should (string-match-p "Claude requests permission" result))
+          (should (string-match-p "Read file /tmp/foo" result))
+          (should (string-match-p "\\*\\*\\*" result))
+          ;; Check face on the *** portion
+          (let ((star-pos (string-match "\\*\\*\\*" result)))
+            (should star-pos)
+            (should (eq (get-text-property star-pos 'face result)
+                        'buzz-permission-face)))
+          ;; Check shell-buffer property
+          (let ((star-pos (string-match "\\*\\*\\*" result)))
+            (should (eq (get-text-property star-pos 'buzz-agent-shell-buffer result)
+                        fake-buf)))
+          ;; Check mouse-face and keymap
+          (let ((star-pos (string-match "\\*\\*\\*" result)))
+            (should (eq (get-text-property star-pos 'mouse-face result)
+                        'highlight))
+            (should (eq (get-text-property star-pos 'keymap result)
+                        buzz-agent-link-map))))
+      (kill-buffer fake-buf))))
+
+(ert-deftest test-buzz-render-permission-event-nil-title ()
+  "Verify permission event with nil title shows 'unknown'."
+  (let ((buzz-timestamp-format "%H:%M")
+        (fake-buf (get-buffer-create "*buzz-test-perm-nil*")))
+    (unwind-protect
+        (let ((result (buzz--render-permission-event
+                       "Claude" nil fake-buf 1000.0)))
+          (should (string-match-p "unknown" result)))
+      (kill-buffer fake-buf))))
+
+(ert-deftest test-buzz-insert-permission-event ()
+  "Verify permission event inserts before separator in buzz buffer."
+  (buzz-test-with-channel "general"
+    (let ((fake-buf (get-buffer-create "*buzz-test-perm-insert*")))
+      (unwind-protect
+          (progn
+            (buzz--insert-permission-event "Claude" "Run bash command" fake-buf)
+            (let ((content (buffer-substring-no-properties
+                            (point-min) (point-max))))
+              (should (string-match-p "Claude requests permission" content))
+              (should (string-match-p "Run bash command" content))
+              ;; Verify it's before separator
+              (let ((perm-pos (string-match "Claude requests" content))
+                    (sep-pos (string-match "─" content)))
+                (should (< perm-pos sep-pos)))))
+        (kill-buffer fake-buf)))))
+
+(ert-deftest test-buzz-permission-cleanup ()
+  "Verify permission-request-token is unsubscribed in cleanup."
+  (let* ((participant (buzz-participant-create
+                       :id "claude" :display-name "Claude"
+                       :kind 'agent :created-at 1000.0))
+         (fake-buf (get-buffer-create "*buzz-test-perm-cleanup*"))
+         (session (buzz-agent-session-create
+                   :participant participant
+                   :shell-buffer fake-buf
+                   :channel "general"
+                   :permission-request-token 42))
+         (unsubscribed-tokens nil))
+    (unwind-protect
+        (cl-letf (((symbol-function 'agent-shell-unsubscribe)
+                   (lambda (&rest args)
+                     (push (plist-get args :subscription) unsubscribed-tokens))))
+          (buzz--agent-cleanup session)
+          (should (member 42 unsubscribed-tokens)))
+      (when (buffer-live-p fake-buf)
+        (kill-buffer fake-buf)))))
+
+;;;; No-Context Agent Tests
+
+(ert-deftest test-buzz-dispatch-no-context-skips-history ()
+  "Verify no-context-p agent gets bare message on first dispatch."
+  (buzz-test-with-channel "general"
+    (let* ((dispatched-texts nil)
+           (fake-buf (get-buffer-create "*buzz-test-no-ctx*"))
+           (session (buzz-agent-session-create
+                     :participant (buzz-participant-create
+                                  :id "Claude" :display-name "Claude"
+                                  :kind 'agent :created-at 1000.0)
+                     :shell-buffer fake-buf
+                     :channel "general"
+                     :no-context-p t)))
+      (unwind-protect
+          (progn
+            (push session buzz--agents)
+            (cl-letf (((symbol-function 'shell-maker-submit)
+                       (lambda (&rest args)
+                         (push (plist-get args :input) dispatched-texts))))
+              ;; First dispatch — should NOT include context
+              (buzz--dispatch-to-agents "general" "hello agent")
+              (should (= (length dispatched-texts) 1))
+              (should-not (string-match-p "Recent messages"
+                                          (car dispatched-texts)))
+              (should (string-match-p "hello agent"
+                                      (car dispatched-texts)))))
+        (kill-buffer fake-buf)))))
+
+(ert-deftest test-buzz-dispatch-normal-agent-gets-context ()
+  "Verify normal agent (no-context-p nil) gets context on first dispatch."
+  (buzz-test-with-channel "general"
+    (let* ((dispatched-texts nil)
+           (fake-buf (get-buffer-create "*buzz-test-with-ctx*"))
+           (session (buzz-agent-session-create
+                     :participant (buzz-participant-create
+                                  :id "Claude" :display-name "Claude"
+                                  :kind 'agent :created-at 1000.0)
+                     :shell-buffer fake-buf
+                     :channel "general")))
+      (unwind-protect
+          (progn
+            (push session buzz--agents)
+            (cl-letf (((symbol-function 'shell-maker-submit)
+                       (lambda (&rest args)
+                         (push (plist-get args :input) dispatched-texts))))
+              (buzz--dispatch-to-agents "general" "hello agent")
+              (should (= (length dispatched-texts) 1))
+              (should (string-match-p "Recent messages"
+                                      (car dispatched-texts)))))
+        (kill-buffer fake-buf)))))
+
+;;;; Typing Indicator Tests
+
+(ert-deftest test-buzz-typing-agents-empty ()
+  "Verify no typing agents when none are busy."
+  (buzz-test-with-channel "general"
+    (should (null (buzz--typing-agents)))))
+
+(ert-deftest test-buzz-typing-agents-one-busy ()
+  "Verify busy agent appears in typing list."
+  (buzz-test-with-channel "general"
+    (let ((session (buzz-agent-session-create
+                    :participant (buzz-participant-create
+                                 :id "Claude" :display-name "Claude"
+                                 :kind 'agent :created-at 1000.0)
+                    :channel "general")))
+      (push session buzz--agents)
+      (setf (buzz-agent-session-busy-p session) t)
+      (should (equal (buzz--typing-agents) '("Claude"))))))
+
+(ert-deftest test-buzz-typing-agents-not-busy ()
+  "Verify non-busy agent does not appear in typing list."
+  (buzz-test-with-channel "general"
+    (let ((session (buzz-agent-session-create
+                    :participant (buzz-participant-create
+                                 :id "Claude" :display-name "Claude"
+                                 :kind 'agent :created-at 1000.0)
+                    :channel "general")))
+      (push session buzz--agents)
+      (should (null (buzz--typing-agents))))))
+
+(ert-deftest test-buzz-update-header-line-no-typing ()
+  "Verify header line without typing indicator."
+  (buzz-test-with-channel "general"
+    (buzz--update-header-line)
+    (should (string-match-p "#general" header-line-format))
+    (should-not (string-match-p "typing" header-line-format))))
+
+(ert-deftest test-buzz-update-header-line-one-typing ()
+  "Verify header line shows single agent typing."
+  (buzz-test-with-channel "general"
+    (let ((session (buzz-agent-session-create
+                    :participant (buzz-participant-create
+                                 :id "Claude" :display-name "Claude"
+                                 :kind 'agent :created-at 1000.0)
+                    :channel "general")))
+      (push session buzz--agents)
+      (setf (buzz-agent-session-busy-p session) t)
+      (buzz--update-header-line)
+      (should (string-match-p "#general" header-line-format))
+      (should (string-match-p "Claude is typing" header-line-format)))))
+
+(ert-deftest test-buzz-update-header-line-multiple-typing ()
+  "Verify header line shows multiple agents typing."
+  (buzz-test-with-channel "general"
+    (dolist (name '("Claude" "Gemini"))
+      (let ((session (buzz-agent-session-create
+                      :participant (buzz-participant-create
+                                   :id name :display-name name
+                                   :kind 'agent :created-at 1000.0)
+                      :channel "general")))
+        (push session buzz--agents)
+        (setf (buzz-agent-session-busy-p session) t)))
+    (buzz--update-header-line)
+    (should (string-match-p "are typing" header-line-format))))
+
+(ert-deftest test-buzz-dispatch-sets-busy ()
+  "Verify dispatching to agent sets busy-p."
+  (buzz-test-with-channel "general"
+    (let* ((fake-buf (get-buffer-create "*buzz-test-busy-flag*"))
+           (session (buzz-agent-session-create
+                     :participant (buzz-participant-create
+                                  :id "Claude" :display-name "Claude"
+                                  :kind 'agent :created-at 1000.0)
+                     :shell-buffer fake-buf
+                     :channel "general")))
+      (unwind-protect
+          (progn
+            (push session buzz--agents)
+            (cl-letf (((symbol-function 'shell-maker-submit)
+                       (lambda (&rest _))))
+              (should-not (buzz-agent-session-busy-p session))
+              (buzz--dispatch-to-agents "general" "hello")
+              (should (buzz-agent-session-busy-p session))))
+        (kill-buffer fake-buf)))))
+
+(ert-deftest test-buzz-turn-complete-clears-busy ()
+  "Verify turn-complete clears busy-p."
+  (buzz-test-with-channel "general"
+    (let* ((session (buzz-agent-session-create
+                     :participant (buzz-participant-create
+                                  :id "Claude" :display-name "Claude"
+                                  :kind 'agent :created-at 1000.0)
+                     :channel "general")))
+      (setf (buzz-agent-session-busy-p session) t)
+      (setf (buzz-agent-session-pending-text session) "response")
+      (buzz--agent-on-turn-complete session (current-buffer))
+      (should-not (buzz-agent-session-busy-p session)))))
+
 ;;; buzz-test.el ends here

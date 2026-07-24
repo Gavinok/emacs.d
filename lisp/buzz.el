@@ -484,7 +484,8 @@ FROM channel_participants WHERE channel = ?"
   (cl-check-type timestamp number)
   (propertize (format-time-string buzz-timestamp-format
                                   (seconds-to-time timestamp))
-              'face 'buzz-timestamp-face))
+              'face 'buzz-timestamp-face
+              'read-only t))
 
 (defun buzz--find-agent-session (author)
   "Find active agent session for AUTHOR in current buffer, or nil."
@@ -526,8 +527,11 @@ to the agent's shell buffer via `buzz-follow-link-at-point'."
                                                  (buzz-event-author event))
                               'keymap buzz-agent-link-map)))
         (setq author (apply #'propertize author link-props))
-        (setq body (apply #'propertize body link-props))))
-    (format "<%s> %s\n %s\n" ts author body)))
+        (setq body (with-temp-buffer
+                     (insert (apply #'propertize body link-props))
+                     (agent-shell-markdown-replace-markup)
+                     (buffer-string)))))
+    (format "<%s> %s\n %s\n" author ts body)))
 
 (defun buzz--render-system-event (event)
   "Render a system EVENT (join/leave/topic) into a formatted string."
@@ -588,9 +592,24 @@ SHELL-BUFFER is the target for navigation."
         (insert (buzz--render-permission-event
                  agent-name title shell-buffer (float-time)))))))
 
+(defun buzz--insert-system-event (author text)
+  "Insert a system notification into the buzz buffer.
+AUTHOR is the participant name, TEXT is the status message."
+  (buzz--assert-buzz-mode)
+  (let* ((inhibit-read-only t)
+         (ts (buzz--format-timestamp (float-time)))
+         (msg (propertize (format "%s *** %s %s\n" ts author text)
+                          'face 'buzz-system-face
+                          'read-only t)))
+    (save-excursion
+      (let ((sep-pos (buzz--find-separator)))
+        (cl-assert sep-pos nil "No separator found in buzz buffer")
+        (goto-char sep-pos)
+        (insert msg)))))
+
 (defun buzz--render-separator ()
   "Return separator line string."
-  (propertize (concat (make-string 40 ?─) "\n")
+  (propertize (concat "\n" (make-string 40 ?─) "\n")
               'face 'buzz-separator-face
               'buzz-separator t))
 
@@ -679,8 +698,7 @@ Renders history, separator, and input area."
     ;; Input marker — positioned after separator boundary
     (set-marker buzz--input-marker (point)))
   (goto-char (point-max))
-  (setq header-line-format
-        (format " #%s" channel-name)))
+  (buzz--update-header-line))
 
 (defun buzz--ensure-db ()
   "Ensure buzz database is open and initialized."
@@ -849,8 +867,7 @@ that agent's shell buffer."
                            :body topic
                            :timestamp (buzz-event-timestamp event))))
     ;; Update header
-    (setq header-line-format
-          (format " #%s — %s" buzz--channel-name topic))))
+    (buzz--update-header-line)))
 
 (defun buzz-search-interactive ()
   "Search messages across channels."
@@ -886,6 +903,39 @@ that agent's shell buffer."
 
 (defvar buzz-channel-history nil
   "History list for channel name completion.")
+
+;;;; Status Indicator
+
+(defface buzz-typing-face
+  '((t :inherit font-lock-warning-face :slant italic))
+  "Face for typing indicator in header line."
+  :group 'buzz)
+
+(defun buzz--typing-agents ()
+  "Return list of display names of busy agents in current channel."
+  (mapcar (lambda (s)
+            (buzz-participant-display-name
+             (buzz-agent-session-participant s)))
+          (cl-remove-if-not #'buzz-agent-session-busy-p buzz--agents)))
+
+(defun buzz--update-header-line ()
+  "Update header-line to reflect current channel and typing status."
+  (when buzz--channel-name
+    (let* ((topic (when-let ((ch (buzz-db-get-channel buzz--db buzz--channel-name)))
+                    (unless (string-empty-p (buzz-channel-topic ch))
+                      (buzz-channel-topic ch))))
+           (typing (buzz--typing-agents))
+           (parts (list (format " #%s" buzz--channel-name))))
+      (when topic
+        (push (format " — %s" topic) (cdr parts)))
+      (when typing
+        (let ((indicator (if (= (length typing) 1)
+                             (format "%s is typing..." (car typing))
+                           (format "%s are typing..."
+                                   (string-join typing ", ")))))
+          (nconc parts (list " "
+                             (propertize indicator 'face 'buzz-typing-face)))))
+      (setq header-line-format (mapconcat #'identity parts "")))))
 
 ;;;; Entry Point
 
@@ -997,7 +1047,9 @@ Returns a string like \"project-name/branch\" or just \"project-name\"."
   (permission-request-token nil :type (or null integer))
   (pending-text "" :type string)
   (prompted-p nil :type boolean)
-  (capture-setup-p nil :type boolean))
+  (capture-setup-p nil :type boolean)
+  (no-context-p nil :type boolean)
+  (busy-p nil :type boolean))
 
 (defun buzz-agent-session-create (&rest args)
   "Create a `buzz-agent-session' with validation.
@@ -1048,6 +1100,10 @@ Idempotent — only sets up capture once per session."
 Flushes accumulated text as a message event in BUZZ-BUF.
 If the agent's response contains @mentions of other agents,
 dispatches to those agents."
+  (setf (buzz-agent-session-busy-p session) nil)
+  (when (buffer-live-p buzz-buf)
+    (with-current-buffer buzz-buf
+      (buzz--update-header-line)))
   (let ((text (string-trim (buzz-agent-session-pending-text session))))
     (setf (buzz-agent-session-pending-text session) "")
     (when (and (not (string-empty-p text))
@@ -1158,15 +1214,18 @@ FROM-AUTHOR is the name of the message sender (for formatting)."
       (when (and (string= (buzz-agent-session-channel session) channel)
                  (buzz-agent-session-shell-buffer session)
                  (buffer-live-p (buzz-agent-session-shell-buffer session)))
-        (let ((prompt (if (buzz-agent-session-prompted-p session)
+        (let ((prompt (if (or (buzz-agent-session-prompted-p session)
+                              (buzz-agent-session-no-context-p session))
                           (format "<%s> %s" from text)
                         (buzz--agent-context-prompt
                          channel text
                          (buzz-participant-id
                           (buzz-agent-session-participant session))))))
           (setf (buzz-agent-session-prompted-p session) t)
+          (setf (buzz-agent-session-busy-p session) t)
           (with-current-buffer (buzz-agent-session-shell-buffer session)
-            (shell-maker-submit :input prompt)))))))
+            (shell-maker-submit :input prompt)))))
+    (buzz--update-header-line)))
 
 ;;;###autoload
 (defun buzz--agent-default-name (config)
@@ -1197,11 +1256,13 @@ If DESIRED-NAME is already taken, appends <2>, <3>, etc."
         (format "%s<%d>" desired-name n)))))
 
 ;;;###autoload
-(defun buzz-invite-agent ()
+(defun buzz-invite-agent (&optional no-context)
   "Invite an AI agent to the current channel.
 Selects an agent from `agent-shell-agent-configs', prompts for a
-name (defaulting to the agent type), and starts it in the background."
-  (interactive)
+name (defaulting to the agent type), and starts it in the background.
+With prefix arg NO-CONTEXT, agent receives messages without channel
+history context on first dispatch."
+  (interactive "P")
   (buzz--assert-buzz-mode)
   (unless (buzz--agent-available-p)
     (user-error "agent-shell not available; install the agent-shell package"))
@@ -1219,7 +1280,7 @@ name (defaulting to the agent type), and starts it in the background."
          (channel buzz--channel-name)
          (buzz-buf (current-buffer))
          (shell-buf (let ((agent-shell-buffer-name-format (lambda (a-name p-name)
-                                                            (format "%s: %s Agent @ %s"
+                                                            (format " %s: %s Agent @ %s"
                                                                     agent-name
                                                                     a-name
                                                                     p-name))))
@@ -1234,7 +1295,8 @@ name (defaulting to the agent type), and starts it in the background."
          (session (buzz-agent-session-create
                    :participant participant
                    :shell-buffer shell-buf
-                   :channel channel)))
+                   :channel channel
+                   :no-context-p (and no-context t))))
     ;; Track agent in channel
     (push session buzz--agents)
     ;; Register participant in DB
@@ -1248,12 +1310,15 @@ name (defaulting to the agent type), and starts it in the background."
                            :id id :channel channel :kind 'join
                            :author agent-name
                            :timestamp (buzz-event-timestamp event))))
-    ;; Set up ACP message capture after init completes
+    ;; Set up ACP message capture after init completes + announce ready
     (agent-shell-subscribe-to
      :shell-buffer shell-buf
      :event 'init-finished
      :on-event (lambda (_event)
-                 (buzz--agent-setup-capture session)))
+                 (buzz--agent-setup-capture session)
+                 (when (buffer-live-p buzz-buf)
+                   (with-current-buffer buzz-buf
+                     (buzz--insert-system-event agent-name "is ready")))))
     ;; Capture turn completions → flush text to buzz event
     (setf (buzz-agent-session-turn-complete-token session)
           (agent-shell-subscribe-to
@@ -1276,11 +1341,13 @@ name (defaulting to the agent type), and starts it in the background."
            :on-event (lambda (event)
                        (when (buffer-live-p buzz-buf)
                          (with-current-buffer buzz-buf
-                           (let* ((tool-call (alist-get :tool-call (cdr event)))
-                                  (title (alist-get :title tool-call)))
+                           (let* ((data (alist-get :data event))
+                                  (tool-call (alist-get :tool-call data))
+                                  (title (map-elt tool-call :title)))
                              (buzz--insert-permission-event
                               agent-name title shell-buf)))))))
-    (message "Invited %s to #%s" agent-name channel)))
+    (message "Invited %s to #%s%s" agent-name channel
+             (if no-context " (no history)" ""))))
 
 (provide 'buzz)
 ;;; buzz.el ends here
