@@ -33,7 +33,7 @@
 ;;; Ideas:
 
 ;; I was thinking we could implement the following
-;; - [ ] Allow existing agent shells to join a session
+;; - [x] Allow existing agent shells to join a session
 ;; - [ ] Allow the deletion of shells
 ;; - [ ] Allow the use of gptel?
 ;; - [ ] reuse irc backend?
@@ -85,6 +85,15 @@
 (defcustom buzz-timestamp-format "%Y-%m-%d %H:%M"
   "Format string for displaying message timestamps."
   :type 'string
+  :group 'buzz)
+
+(defcustom buzz-worktree-directory
+  (expand-file-name "buzz-worktrees"
+                    (or (getenv "XDG_CACHE_HOME")
+                        (expand-file-name "~/.cache")))
+  "Directory where per-agent git worktrees are created.
+Each agent in a branch channel gets its own worktree under this path."
+  :type 'directory
   :group 'buzz)
 
 ;;;; Internal State
@@ -341,14 +350,14 @@ LIMIT defaults to `buzz-default-history-count'.  OFFSET defaults to 0."
   (buzz--assert-db db)
   (cl-check-type channel string)
   (let* ((lim (or limit buzz-default-history-count))
-         (off (or offset 0))
-         (rows (sqlite-select db
-                              "SELECT id, channel, kind, author, body, parent_id, timestamp, signature
-FROM events WHERE channel = ? ORDER BY timestamp ASC LIMIT ? OFFSET ?"
-                              (list channel lim off))))
+         (off (or offset 0)))
     (cl-check-type lim integer)
     (cl-check-type off integer)
-    (mapcar #'buzz--row-to-event rows)))
+    (let ((rows (sqlite-select db
+                               "SELECT id, channel, kind, author, body, parent_id, timestamp, signature
+FROM events WHERE channel = ? ORDER BY timestamp ASC LIMIT ? OFFSET ?"
+                               (list channel lim off))))
+      (mapcar #'buzz--row-to-event rows))))
 
 (defun buzz-db-get-events-after (db channel after-id)
   "Retrieve events for CHANNEL with id > AFTER-ID.
@@ -637,7 +646,9 @@ AUTHOR is the participant name, TEXT is the status message."
   "C-c C-n" #'buzz-channel-create-interactive
   "C-c C-f" #'buzz-search-interactive
   "C-c C-t" #'buzz-channel-set-topic-interactive
-  "C-c C-a" #'buzz-invite-agent)
+  "C-c C-a" #'buzz-invite-agent
+  "C-c C-j" #'buzz-join-agent
+  "C-c C-b" #'buzz-branch-channel)
 
 (define-derived-mode buzz-mode fundamental-mode "Buzz"
   "Major mode for buzz collaborative channels.
@@ -697,6 +708,11 @@ Renders history, separator, and input area."
                            '(read-only t rear-nonsticky (read-only))))
     ;; Input marker — positioned after separator boundary
     (set-marker buzz--input-marker (point)))
+  ;; Set default-directory to project root if channel has one
+  (when-let ((ch (buzz-db-get-channel buzz--db channel-name))
+             (root (buzz-channel-project-root ch))
+             ((file-directory-p root)))
+    (setq default-directory root))
   (goto-char (point-max))
   (buzz--update-header-line))
 
@@ -816,7 +832,8 @@ that agent's shell buffer."
       (with-current-buffer buf
         (unless (derived-mode-p 'buzz-mode)
           (buzz-mode))
-        (buzz--setup-buffer name)
+        (unless (string= buzz--channel-name name)
+          (buzz--setup-buffer name))
         (buzz--start-polling))
       (pop-to-buffer buf))))
 
@@ -874,6 +891,8 @@ that agent's shell buffer."
   (interactive)
   (buzz--ensure-db)
   (let* ((query (read-string "Search: "))
+         (_ (when (string-empty-p query)
+              (user-error "Search query cannot be empty")))
          (channel (when (and (derived-mode-p 'buzz-mode) buzz--channel-name)
                     (when (y-or-n-p (format "Restrict to #%s? " buzz--channel-name))
                       buzz--channel-name)))
@@ -919,15 +938,25 @@ that agent's shell buffer."
           (cl-remove-if-not #'buzz-agent-session-busy-p buzz--agents)))
 
 (defun buzz--update-header-line ()
-  "Update header-line to reflect current channel and typing status."
+  "Update header-line to reflect current channel, project/branch, and typing status."
   (when buzz--channel-name
-    (let* ((topic (when-let ((ch (buzz-db-get-channel buzz--db buzz--channel-name)))
+    (let* ((ch (when (and buzz--db (sqlitep buzz--db))
+                 (buzz-db-get-channel buzz--db buzz--channel-name)))
+           (topic (when ch
                     (unless (string-empty-p (buzz-channel-topic ch))
                       (buzz-channel-topic ch))))
+           (proj-root (when ch (buzz-channel-project-root ch)))
+           (branch (when ch (buzz-channel-branch ch)))
+           (proj-name (when proj-root
+                        (file-name-nondirectory
+                         (directory-file-name proj-root))))
            (typing (buzz--typing-agents))
            (parts (list (format " #%s" buzz--channel-name))))
+      (when (and proj-name branch)
+        (nconc parts (list (propertize (format " [%s @ %s]" proj-name branch)
+                                       'face 'font-lock-comment-face))))
       (when topic
-        (push (format " — %s" topic) (cdr parts)))
+        (nconc parts (list (format " — %s" topic))))
       (when typing
         (let ((indicator (if (= (length typing) 1)
                              (format "%s is typing..." (car typing))
@@ -1024,15 +1053,45 @@ Returns a string like \"project-name/branch\" or just \"project-name\"."
                               (buzz--current-branch)))
     (buzz-channel-open name)))
 
+;;;###autoload
+(defun buzz-branch-channel (branch)
+  "Open or create a channel tied to BRANCH in the current project.
+Uses `magit-read-branch' when available, otherwise prompts for branch name.
+Channel stores project-root and branch metadata so invited agents get
+isolated git worktrees on that branch."
+  (interactive
+   (list (if (fboundp 'magit-read-branch)
+             (magit-read-branch "Channel for branch")
+           (read-string "Branch: " (buzz--current-branch)))))
+  (cl-check-type branch string)
+  (when (string-empty-p branch)
+    (user-error "Branch name cannot be empty"))
+  (let* ((proj (project-current))
+         (proj-root (when proj (project-root proj)))
+         (proj-name (when proj-root
+                      (file-name-nondirectory
+                       (directory-file-name proj-root))))
+         (channel-name (if proj-name
+                           (format "%s/%s" proj-name branch)
+                         branch)))
+    (cl-assert proj-name nil "No project found for current directory")
+    (buzz--ensure-db)
+    (unless (buzz-db-get-channel buzz--db channel-name)
+      (buzz-db-create-channel buzz--db channel-name nil proj-root branch))
+    (buzz-channel-open channel-name)))
+
 ;;;; Agent Integration
 
 ;; Forward declarations — agent-shell is an optional dependency
 (declare-function agent-shell--start "agent-shell")
+(declare-function agent-shell-buffers "agent-shell")
 (declare-function agent-shell-subscribe-to "agent-shell")
 (declare-function agent-shell-unsubscribe "agent-shell")
 (declare-function agent-shell-select-config "agent-shell")
 (declare-function acp-subscribe-to-notifications "acp")
 (declare-function shell-maker-submit "shell-maker")
+(declare-function agent-shell-markdown-replace-markup "agent-shell-markdown")
+(declare-function magit-read-branch "magit-branch")
 (defvar agent-shell--state)
 (defvar agent-shell-agent-configs)
 
@@ -1045,16 +1104,19 @@ Returns a string like \"project-name/branch\" or just \"project-name\"."
   (turn-complete-token nil :type (or null integer))
   (clean-up-token nil :type (or null integer))
   (permission-request-token nil :type (or null integer))
+  (input-submitted-token nil :type (or null integer))
   (pending-text "" :type string)
   (prompted-p nil :type boolean)
   (capture-setup-p nil :type boolean)
   (no-context-p nil :type boolean)
-  (busy-p nil :type boolean))
+  (busy-p nil :type boolean)
+  (worktree-path nil :type (or null string))
+  (owned-p t :type boolean))
 
 (defun buzz-agent-session-create (&rest args)
   "Create a `buzz-agent-session' with validation.
 ARGS are keyword arguments: :participant, :shell-buffer, :channel,
-:turn-complete-token, :clean-up-token, :pending-text."
+:turn-complete-token, :clean-up-token, :pending-text, :worktree-path."
   (let ((s (apply #'buzz--make-agent-session args)))
     (cl-check-type (buzz-agent-session-participant s) buzz-participant)
     (cl-check-type (buzz-agent-session-channel s) string)
@@ -1063,6 +1125,8 @@ ARGS are keyword arguments: :participant, :shell-buffer, :channel,
     (when (buzz-agent-session-shell-buffer s)
       (cl-check-type (buzz-agent-session-shell-buffer s) buffer))
     (cl-check-type (buzz-agent-session-pending-text s) string)
+    (when (buzz-agent-session-worktree-path s)
+      (cl-check-type (buzz-agent-session-worktree-path s) string))
     s))
 
 (defun buzz--agent-available-p ()
@@ -1094,6 +1158,21 @@ Idempotent — only sets up capture once per session."
                  (setf (buzz-agent-session-pending-text session)
                        (concat (buzz-agent-session-pending-text session)
                                text)))))))))))
+
+(defun buzz--agent-subscribe-input-submitted (session shell-buf buzz-buf)
+  "Subscribe to input-submitted events on SHELL-BUF for SESSION.
+Sets busy-p and updates header line in BUZZ-BUF so the typing
+indicator works even when the agent receives input directly
+in its shell buffer (not via buzz dispatch)."
+  (setf (buzz-agent-session-input-submitted-token session)
+        (agent-shell-subscribe-to
+         :shell-buffer shell-buf
+         :event 'input-submitted
+         :on-event (lambda (_event)
+                     (setf (buzz-agent-session-busy-p session) t)
+                     (when (buffer-live-p buzz-buf)
+                       (with-current-buffer buzz-buf
+                         (buzz--update-header-line)))))))
 
 (defun buzz--agent-on-turn-complete (session buzz-buf)
   "Handle turn completion for agent SESSION.
@@ -1144,7 +1223,9 @@ Inserts a leave event and removes SESSION from BUZZ-BUF's agent list."
       (setq buzz--agents (delq session buzz--agents)))))
 
 (defun buzz--agent-cleanup (session)
-  "Clean up agent SESSION: unsubscribe events and kill shell buffer."
+  "Clean up agent SESSION: unsubscribe events, optionally kill shell buffer.
+Only kills the shell buffer if the session owns it (i.e. was not joined
+from an existing shell via `buzz-join-agent')."
   (when-let ((buf (buzz-agent-session-shell-buffer session))
              ((buffer-live-p buf)))
     (when-let ((token (buzz-agent-session-turn-complete-token session)))
@@ -1159,7 +1240,86 @@ Inserts a leave event and removes SESSION from BUZZ-BUF's agent list."
       (ignore-errors
         (with-current-buffer buf
           (agent-shell-unsubscribe :subscription token))))
-    (kill-buffer buf)))
+    (when-let ((token (buzz-agent-session-input-submitted-token session)))
+      (ignore-errors
+        (with-current-buffer buf
+          (agent-shell-unsubscribe :subscription token))))
+    (when (buzz-agent-session-owned-p session)
+      (kill-buffer buf)))
+  ;; Delete worktree after shell is gone
+  (when-let ((wt-path (buzz-agent-session-worktree-path session)))
+    (ignore-errors
+      (when (and buzz--db (sqlitep buzz--db))
+        (when-let* ((ch (buzz-db-get-channel
+                         buzz--db (buzz-agent-session-channel session)))
+                    (proj-root (buzz-channel-project-root ch)))
+          (buzz--worktree-delete proj-root wt-path))))))
+
+;;;; Worktree Lifecycle
+
+(defun buzz--worktree-path (project-name branch agent-name)
+  "Compute worktree path for AGENT-NAME on BRANCH in PROJECT-NAME.
+Returns an absolute path string under `buzz-worktree-directory'."
+  (cl-check-type project-name string)
+  (cl-check-type branch string)
+  (cl-check-type agent-name string)
+  (expand-file-name
+   (replace-regexp-in-string "[^A-Za-z0-9_-]" "_"
+                             (format "%s--%s--%s" project-name branch agent-name))
+   buzz-worktree-directory))
+
+(defun buzz--find-worktree-for-branch (project-root branch)
+  "Find existing worktree path for BRANCH in PROJECT-ROOT.
+Parses `git worktree list --porcelain' output.
+Returns path string or nil."
+  (let* ((default-directory project-root)
+         (list-buf (generate-new-buffer " *buzz-worktree-list*")))
+    (unwind-protect
+        (progn
+          (call-process "git" nil list-buf nil "worktree" "list" "--porcelain")
+          (with-current-buffer list-buf
+            (goto-char (point-min))
+            (let (current-path found)
+              (while (and (not found) (not (eobp)))
+                (cond
+                 ((looking-at "worktree \\(.+\\)")
+                  (setq current-path (match-string 1)))
+                 ((looking-at (concat "branch refs/heads/"
+                                      (regexp-quote branch)
+                                      "$"))
+                  (setq found current-path)))
+                (forward-line 1))
+              found)))
+      (kill-buffer list-buf))))
+
+(defun buzz--worktree-create (project-root branch worktree-path)
+  "Create a git worktree at WORKTREE-PATH for BRANCH in PROJECT-ROOT.
+Returns WORKTREE-PATH (or an existing worktree path if branch already
+checked out elsewhere).  Signals error on unrecoverable failure."
+  (cl-check-type project-root string)
+  (cl-check-type branch string)
+  (cl-check-type worktree-path string)
+  (make-directory (file-name-directory worktree-path) t)
+  (let* ((default-directory project-root)
+         (result (call-process "git" nil nil nil
+                               "worktree" "add" worktree-path branch)))
+    (if (= result 0)
+        worktree-path
+      ;; Branch may already be checked out — find its existing worktree
+      (let ((existing (buzz--find-worktree-for-branch project-root branch)))
+        (or existing
+            (error "Failed to create worktree for branch %s at %s"
+                   branch worktree-path))))))
+
+(defun buzz--worktree-delete (project-root worktree-path)
+  "Remove git worktree at WORKTREE-PATH from PROJECT-ROOT repo.
+Silently ignores errors."
+  (when (and (stringp project-root)
+             (stringp worktree-path)
+             (file-directory-p worktree-path))
+    (let ((default-directory project-root))
+      (call-process "git" nil nil nil
+                    "worktree" "remove" "--force" worktree-path))))
 
 (defun buzz--parse-mentions (text)
   "Extract @mentions from TEXT.
@@ -1178,10 +1338,17 @@ TEXT is the latest human message to respond to."
   (cl-check-type channel string)
   (cl-check-type text string)
   (cl-check-type agent-name string)
-  (let ((recent (buzz-db-get-events buzz--db channel 10)))
+  (let* ((recent (buzz-db-get-events buzz--db channel 10))
+         (ch (buzz-db-get-channel buzz--db channel))
+         (proj-root (when ch (buzz-channel-project-root ch)))
+         (branch (when ch (buzz-channel-branch ch)))
+         (proj-name (when proj-root
+                      (file-name-nondirectory (directory-file-name proj-root)))))
     (concat
      (format "You are %s, participating in buzz channel #%s.\n"
              agent-name channel)
+     (when (and proj-name branch)
+       (format "Project: %s  Branch: %s\n" proj-name branch))
      "Your messages will appear under this name.\n"
      "Use @name to direct a message to a specific participant.\n"
      "Recent messages:\n"
@@ -1227,7 +1394,6 @@ FROM-AUTHOR is the name of the message sender (for formatting)."
             (shell-maker-submit :input prompt)))))
     (buzz--update-header-line)))
 
-;;;###autoload
 (defun buzz--agent-default-name (config)
   "Derive a default agent name from CONFIG."
   (or (map-elt config :mode-line-name)
@@ -1260,8 +1426,11 @@ If DESIRED-NAME is already taken, appends <2>, <3>, etc."
   "Invite an AI agent to the current channel.
 Selects an agent from `agent-shell-agent-configs', prompts for a
 name (defaulting to the agent type), and starts it in the background.
+On a branch channel (one with project-root and branch metadata), the agent
+gets an isolated git worktree so it can write code without touching the
+user's working tree.
 With prefix arg NO-CONTEXT, agent receives messages without channel
-history context on first dispatch."
+history context on first dispatch, and skips worktree creation."
   (interactive "P")
   (buzz--assert-buzz-mode)
   (unless (buzz--agent-available-p)
@@ -1278,12 +1447,28 @@ history context on first dispatch."
                        (if (string-empty-p input) default-name input)))
          (agent-name (buzz--agent-unique-name agent-name buzz--channel-name))
          (channel buzz--channel-name)
+         (channel-meta (buzz-db-get-channel buzz--db channel))
+         (proj-root (when channel-meta (buzz-channel-project-root channel-meta)))
+         (ch-branch (when channel-meta (buzz-channel-branch channel-meta)))
+         (proj-name (when proj-root
+                      (file-name-nondirectory (directory-file-name proj-root))))
+         ;; Create worktree only for branch channels without C-u prefix
+         (worktree-path
+          (when (and proj-root ch-branch proj-name (not no-context))
+            (let ((path (buzz--worktree-path proj-name ch-branch agent-name)))
+              (condition-case err
+                  (buzz--worktree-create proj-root ch-branch path)
+                (error
+                 (message "buzz: worktree creation failed: %s"
+                          (error-message-string err))
+                 nil)))))
          (buzz-buf (current-buffer))
-         (shell-buf (let ((agent-shell-buffer-name-format (lambda (a-name p-name)
-                                                            (format " %s: %s Agent @ %s"
-                                                                    agent-name
-                                                                    a-name
-                                                                    p-name))))
+         (shell-buf (let ((agent-shell-buffer-name-format
+                           (lambda (a-name p-name)
+                             (format " %s: %s Agent @ %s"
+                                     agent-name a-name p-name)))
+                          (default-directory
+                           (or worktree-path proj-root default-directory)))
                       (agent-shell--start :config config
                                           :no-focus t
                                           :new-session t)))
@@ -1296,6 +1481,7 @@ history context on first dispatch."
                    :participant participant
                    :shell-buffer shell-buf
                    :channel channel
+                   :worktree-path worktree-path
                    :no-context-p (and no-context t))))
     ;; Track agent in channel
     (push session buzz--agents)
@@ -1319,6 +1505,8 @@ history context on first dispatch."
                  (when (buffer-live-p buzz-buf)
                    (with-current-buffer buzz-buf
                      (buzz--insert-system-event agent-name "is ready")))))
+    ;; Typing indicator — track when agent receives any input
+    (buzz--agent-subscribe-input-submitted session shell-buf buzz-buf)
     ;; Capture turn completions → flush text to buzz event
     (setf (buzz-agent-session-turn-complete-token session)
           (agent-shell-subscribe-to
@@ -1348,6 +1536,117 @@ history context on first dispatch."
                               agent-name title shell-buf)))))))
     (message "Invited %s to #%s%s" agent-name channel
              (if no-context " (no history)" ""))))
+
+(defun buzz--running-agent-shells ()
+  "Return alist of (DISPLAY-NAME . BUFFER) for running agent-shell buffers.
+Excludes buffers already joined to the current channel."
+  (let ((already (mapcar #'buzz-agent-session-shell-buffer buzz--agents)))
+    (cl-loop for buf in (agent-shell-buffers)
+             unless (memq buf already)
+             when (buffer-live-p buf)
+             collect (cons (buffer-name buf) buf))))
+
+;;;###autoload
+(defun buzz-join-agent ()
+  "Join an already-running agent-shell session to the current channel.
+Unlike `buzz-invite-agent', this does not start a new shell — it hooks
+into an existing one.  The shell buffer is not killed when the channel
+closes (the session does not own it)."
+  (interactive)
+  (buzz--assert-buzz-mode)
+  (unless (buzz--agent-available-p)
+    (user-error "agent-shell not available; install the agent-shell package"))
+  (cl-assert buzz--channel-name nil "No channel set")
+  (let ((candidates (buzz--running-agent-shells)))
+    (when (null candidates)
+      (user-error "No running agent-shell sessions available to join"))
+    (let* ((choice (completing-read "Join agent shell: "
+                                    (mapcar #'car candidates) nil t))
+           (shell-buf (alist-get choice candidates nil nil #'string=))
+           (default-name
+            (buzz--agent-unique-name
+             (with-current-buffer shell-buf
+               (or (map-nested-elt agent-shell--state
+                                   '(:agent-config :mode-line-name))
+                   (buffer-name shell-buf)))
+             buzz--channel-name))
+           (agent-name (let ((input (read-string
+                                     (format "Agent name (default %s): "
+                                             default-name)
+                                     nil nil default-name)))
+                         (if (string-empty-p input) default-name input)))
+           (agent-name (buzz--agent-unique-name agent-name buzz--channel-name))
+           (channel buzz--channel-name)
+           (buzz-buf (current-buffer))
+           (participant (buzz-participant-create
+                         :id agent-name
+                         :display-name agent-name
+                         :kind 'agent
+                         :created-at (float-time)))
+           (session (buzz-agent-session-create
+                     :participant participant
+                     :shell-buffer shell-buf
+                     :channel channel
+                     :owned-p nil
+                     :no-context-p nil)))
+      ;; Track agent in channel
+      (push session buzz--agents)
+      (buzz-db-add-participant buzz--db channel participant)
+      ;; Insert join event
+      (let* ((event (buzz-event-create
+                     :channel channel :kind 'join
+                     :author agent-name :timestamp (float-time)))
+             (id (buzz-db-insert-event buzz--db event)))
+        (buzz--append-event (buzz-event-create
+                             :id id :channel channel :kind 'join
+                             :author agent-name
+                             :timestamp (buzz-event-timestamp event))))
+      ;; Set up ACP capture immediately — shell already initialized
+      (let ((initialized (with-current-buffer shell-buf
+                           (map-elt agent-shell--state :initialized))))
+        (if initialized
+            (progn
+              (buzz--agent-setup-capture session)
+              (buzz--insert-system-event agent-name "is ready"))
+          ;; Rare: shell still initializing — wait for it
+          (agent-shell-subscribe-to
+           :shell-buffer shell-buf
+           :event 'init-finished
+           :on-event (lambda (_event)
+                       (buzz--agent-setup-capture session)
+                       (when (buffer-live-p buzz-buf)
+                         (with-current-buffer buzz-buf
+                           (buzz--insert-system-event agent-name "is ready")))))))
+      ;; Typing indicator
+      (buzz--agent-subscribe-input-submitted session shell-buf buzz-buf)
+      ;; Subscribe to turn completions
+      (setf (buzz-agent-session-turn-complete-token session)
+            (agent-shell-subscribe-to
+             :shell-buffer shell-buf
+             :event 'turn-complete
+             :on-event (lambda (_event)
+                         (buzz--agent-on-turn-complete session buzz-buf))))
+      ;; Handle shell death
+      (setf (buzz-agent-session-clean-up-token session)
+            (agent-shell-subscribe-to
+             :shell-buffer shell-buf
+             :event 'clean-up
+             :on-event (lambda (_event)
+                         (buzz--agent-on-shell-cleanup session buzz-buf))))
+      ;; Permission requests
+      (setf (buzz-agent-session-permission-request-token session)
+            (agent-shell-subscribe-to
+             :shell-buffer shell-buf
+             :event 'permission-request
+             :on-event (lambda (event)
+                         (when (buffer-live-p buzz-buf)
+                           (with-current-buffer buzz-buf
+                             (let* ((data (alist-get :data event))
+                                    (tool-call (alist-get :tool-call data))
+                                    (title (map-elt tool-call :title)))
+                               (buzz--insert-permission-event
+                                agent-name title shell-buf)))))))
+      (message "Joined %s to #%s" agent-name channel))))
 
 (provide 'buzz)
 ;;; buzz.el ends here

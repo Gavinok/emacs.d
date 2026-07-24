@@ -1279,7 +1279,9 @@ Binds `db' to the database handle and `buf' to the channel buffer."
                   "I think @Gemini should weigh in")
             (cl-letf (((symbol-function 'shell-maker-submit)
                        (lambda (&rest _)
-                         (push (buffer-name (current-buffer)) dispatched-to))))
+                         (push (buffer-name (current-buffer)) dispatched-to)))
+                      ((symbol-function 'agent-shell-markdown-replace-markup)
+                       (lambda ())))
               (buzz--agent-on-turn-complete session1 (current-buffer))
               ;; Should have dispatched to Gemini's buffer
               (should (= (length dispatched-to) 1))
@@ -1304,7 +1306,9 @@ Binds `db' to the database handle and `buf' to the channel buffer."
             (setf (buzz-agent-session-pending-text session1)
                   "Just a plain response")
             (cl-letf (((symbol-function 'shell-maker-submit)
-                       (lambda (&rest _) (cl-incf dispatch-count))))
+                       (lambda (&rest _) (cl-incf dispatch-count)))
+                      ((symbol-function 'agent-shell-markdown-replace-markup)
+                       (lambda ())))
               (buzz--agent-on-turn-complete session1 (current-buffer))
               ;; No mentions → no chained dispatch
               (should (= dispatch-count 0))))
@@ -1528,23 +1532,25 @@ Binds `db' to the database handle and `buf' to the channel buffer."
       (unwind-protect
           (progn
             (push session buzz--agents)
-            (let* ((event (buzz-event-create
-                           :channel "general" :kind 'message
-                           :author "Claude" :body "agent response"
-                           :timestamp 1000.0))
-                   (rendered (buzz--render-message event)))
-              ;; Author should have shell-buffer property
-              (let ((author-pos (string-match "Claude" rendered)))
-                (should author-pos)
-                (should (eq (get-text-property author-pos
-                                               'buzz-agent-shell-buffer rendered)
-                            fake-buf)))
-              ;; Body should have shell-buffer property
-              (let ((body-pos (string-match "agent response" rendered)))
-                (should body-pos)
-                (should (eq (get-text-property body-pos
-                                               'buzz-agent-shell-buffer rendered)
-                            fake-buf)))))
+            (cl-letf (((symbol-function 'agent-shell-markdown-replace-markup)
+                       (lambda ())))
+              (let* ((event (buzz-event-create
+                             :channel "general" :kind 'message
+                             :author "Claude" :body "agent response"
+                             :timestamp 1000.0))
+                     (rendered (buzz--render-message event)))
+                ;; Author should have shell-buffer property
+                (let ((author-pos (string-match "Claude" rendered)))
+                  (should author-pos)
+                  (should (eq (get-text-property author-pos
+                                                 'buzz-agent-shell-buffer rendered)
+                              fake-buf)))
+                ;; Body should have shell-buffer property
+                (let ((body-pos (string-match "agent response" rendered)))
+                  (should body-pos)
+                  (should (eq (get-text-property body-pos
+                                                 'buzz-agent-shell-buffer rendered)
+                              fake-buf))))))
         (kill-buffer fake-buf)))))
 
 (ert-deftest test-buzz-render-message-human-no-shell-buffer-property ()
@@ -1574,14 +1580,16 @@ Binds `db' to the database handle and `buf' to the channel buffer."
       (unwind-protect
           (progn
             (push session buzz--agents)
-            (let* ((event (buzz-event-create
-                           :channel "general" :kind 'message
-                           :author "Claude" :body "hi"
-                           :timestamp 1000.0))
-                   (rendered (buzz--render-message event))
-                   (author-pos (string-match "Claude" rendered)))
-              (should (eq (get-text-property author-pos 'face rendered)
-                          'buzz-agent-face))))
+            (cl-letf (((symbol-function 'agent-shell-markdown-replace-markup)
+                       (lambda ())))
+              (let* ((event (buzz-event-create
+                             :channel "general" :kind 'message
+                             :author "Claude" :body "hi"
+                             :timestamp 1000.0))
+                     (rendered (buzz--render-message event))
+                     (author-pos (string-match "Claude" rendered)))
+                (should (eq (get-text-property author-pos 'face rendered)
+                            'buzz-agent-face)))))
         (kill-buffer fake-buf)))))
 
 (ert-deftest test-buzz-ret-in-input-area-sends ()
@@ -1623,7 +1631,9 @@ Binds `db' to the database handle and `buf' to the channel buffer."
             (push session buzz--agents)
             ;; Simulate agent turn-complete to render with properties
             (setf (buzz-agent-session-pending-text session) "agent says hi")
-            (buzz--agent-on-turn-complete session (current-buffer))
+            (cl-letf (((symbol-function 'agent-shell-markdown-replace-markup)
+                       (lambda ())))
+              (buzz--agent-on-turn-complete session (current-buffer)))
             ;; Find agent text in buffer
             (goto-char (point-min))
             (should (search-forward "agent says hi" nil t))
@@ -1871,5 +1881,176 @@ Binds `db' to the database handle and `buf' to the channel buffer."
       (setf (buzz-agent-session-pending-text session) "response")
       (buzz--agent-on-turn-complete session (current-buffer))
       (should-not (buzz-agent-session-busy-p session)))))
+
+;;;; Branch Channel + Worktree Tests
+
+(ert-deftest test-buzz-worktree-path ()
+  "Verify worktree path computation produces expected string."
+  (let ((buzz-worktree-directory "/tmp/buzz-worktrees"))
+    (let ((path (buzz--worktree-path "myproject" "feature/auth" "Claude")))
+      (should (stringp path))
+      ;; Should be under buzz-worktree-directory
+      (should (string-prefix-p "/tmp/buzz-worktrees/" path))
+      ;; Should contain project, branch, and agent info (sanitized)
+      (should (string-match-p "myproject" path))
+      (should (string-match-p "Claude" path))
+      ;; Slashes in branch name should be replaced
+      (should-not (string-match-p "/" (file-name-nondirectory path))))))
+
+(ert-deftest test-buzz-worktree-path-sanitizes-special-chars ()
+  "Verify special characters in names are replaced with underscores."
+  (let ((buzz-worktree-directory "/tmp/buzz-worktrees"))
+    (let ((path (buzz--worktree-path "my-proj" "feat/new-thing" "Claude<2>")))
+      (let ((basename (file-name-nondirectory path)))
+        ;; No slashes or angle brackets in basename
+        (should-not (string-match-p "[/<>]" basename))))))
+
+(ert-deftest test-buzz-branch-channel-name ()
+  "Verify buzz-branch-channel creates channel with correct name and metadata."
+  (buzz-test-with-db
+    (buzz-db-init db)
+    ;; Simulate what buzz-branch-channel does
+    (let* ((proj-root "/home/gavin/myproject")
+           (branch "feature/auth")
+           (proj-name (file-name-nondirectory (directory-file-name proj-root)))
+           (channel-name (format "%s/%s" proj-name branch)))
+      (buzz-db-create-channel db channel-name nil proj-root branch)
+      (let ((ch (buzz-db-get-channel db channel-name)))
+        (should (buzz-channel-p ch))
+        (should (equal (buzz-channel-name ch) "myproject/feature/auth"))
+        (should (equal (buzz-channel-project-root ch) "/home/gavin/myproject"))
+        (should (equal (buzz-channel-branch ch) "feature/auth"))))))
+
+(ert-deftest test-buzz-update-header-line-with-branch ()
+  "Verify header line shows [project @ branch] for branch channels."
+  (let* ((db-file (make-temp-file "buzz-test" nil ".db"))
+         (buzz-database-file db-file)
+         (buzz--db nil)
+         (buzz-user-name "testuser")
+         (buzz-timestamp-format "%H:%M")
+         (db (buzz-db-open db-file))
+         buf)
+    (unwind-protect
+        (progn
+          (buzz-db-init db)
+          (buzz-db-create-channel db "myproject/feat"
+                                  "" "/home/test/myproject" "feat")
+          (setq buf (get-buffer-create "*buzz-test: #branch-header*"))
+          (with-current-buffer buf
+            (buzz-mode)
+            (buzz--setup-buffer "myproject/feat")
+            (buzz--update-header-line)
+            ;; Header should show channel name
+            (should (string-match-p "#myproject/feat" header-line-format))
+            ;; Header should show [project @ branch]
+            (should (string-match-p "\\[myproject @ feat\\]"
+                                    header-line-format))))
+      (when (buffer-live-p buf) (kill-buffer buf))
+      (buzz-db-close)
+      (delete-file db-file)
+      (when (file-exists-p (concat db-file "-wal"))
+        (delete-file (concat db-file "-wal")))
+      (when (file-exists-p (concat db-file "-shm"))
+        (delete-file (concat db-file "-shm"))))))
+
+(ert-deftest test-buzz-update-header-line-no-branch ()
+  "Verify header line does not show [project @ branch] for plain channels."
+  (buzz-test-with-channel "general"
+    (buzz--update-header-line)
+    (should (string-match-p "#general" header-line-format))
+    (should-not (string-match-p "\\[" header-line-format))))
+
+(ert-deftest test-buzz-agent-context-prompt-with-project ()
+  "Verify context prompt includes project and branch when channel has metadata."
+  (let* ((db-file (make-temp-file "buzz-test" nil ".db"))
+         (buzz-database-file db-file)
+         (buzz--db nil)
+         (buzz-user-name "testuser")
+         (buzz-timestamp-format "%H:%M")
+         (db (buzz-db-open db-file))
+         buf)
+    (unwind-protect
+        (progn
+          (buzz-db-init db)
+          (buzz-db-create-channel db "myproject/feat"
+                                  "" "/home/test/myproject" "feat")
+          (setq buf (get-buffer-create "*buzz-test: #ctx-prompt*"))
+          (with-current-buffer buf
+            (buzz-mode)
+            (buzz--setup-buffer "myproject/feat")
+            (let ((prompt (buzz--agent-context-prompt
+                           "myproject/feat" "hello" "Claude")))
+              (should (stringp prompt))
+              (should (string-match-p "You are Claude" prompt))
+              (should (string-match-p "#myproject/feat" prompt))
+              ;; Should include project and branch
+              (should (string-match-p "Project:.*myproject" prompt))
+              (should (string-match-p "Branch:.*feat" prompt)))))
+      (when (buffer-live-p buf) (kill-buffer buf))
+      (buzz-db-close)
+      (delete-file db-file)
+      (when (file-exists-p (concat db-file "-wal"))
+        (delete-file (concat db-file "-wal")))
+      (when (file-exists-p (concat db-file "-shm"))
+        (delete-file (concat db-file "-shm"))))))
+
+(ert-deftest test-buzz-agent-context-prompt-without-project ()
+  "Verify context prompt omits project/branch for plain channels."
+  (buzz-test-with-channel "general"
+    (let ((prompt (buzz--agent-context-prompt "general" "hello" "Claude")))
+      (should (string-match-p "You are Claude" prompt))
+      (should-not (string-match-p "Project:" prompt))
+      (should-not (string-match-p "Branch:" prompt)))))
+
+(ert-deftest test-buzz-worktree-cleanup-on-agent-cleanup ()
+  "Verify worktree-delete is called during agent cleanup when session has worktree-path."
+  (buzz-test-with-channel "general"
+    (let* ((deleted-paths nil)
+           (participant (buzz-participant-create
+                         :id "claude" :display-name "Claude"
+                         :kind 'agent :created-at 1000.0))
+           (fake-buf (get-buffer-create "*buzz-test-wt-cleanup*"))
+           (session (buzz-agent-session-create
+                     :participant participant
+                     :shell-buffer fake-buf
+                     :channel "general"
+                     :worktree-path "/tmp/buzz-worktrees/proj--feat--claude")))
+      ;; Give the channel a project-root so cleanup can find it
+      (sqlite-execute db "UPDATE channels SET project_root = '/home/test/proj' WHERE name = 'general'")
+      (unwind-protect
+          (cl-letf (((symbol-function 'buzz--worktree-delete)
+                     (lambda (_root path)
+                       (push path deleted-paths)))
+                    ((symbol-function 'agent-shell-unsubscribe)
+                     (lambda (&rest _))))
+            (buzz--agent-cleanup session)
+            ;; Worktree path should have been passed to delete
+            (should (member "/tmp/buzz-worktrees/proj--feat--claude"
+                            deleted-paths)))
+        (when (buffer-live-p fake-buf)
+          (kill-buffer fake-buf))))))
+
+(ert-deftest test-buzz-agent-session-create-with-worktree-path ()
+  "Verify agent session accepts and validates worktree-path."
+  (let* ((participant (buzz-participant-create
+                       :id "claude" :display-name "Claude"
+                       :kind 'agent :created-at 1000.0))
+         (session (buzz-agent-session-create
+                   :participant participant
+                   :channel "general"
+                   :worktree-path "/tmp/some/worktree")))
+    (should (buzz-agent-session-p session))
+    (should (equal (buzz-agent-session-worktree-path session)
+                   "/tmp/some/worktree"))))
+
+(ert-deftest test-buzz-agent-session-create-nil-worktree-path ()
+  "Verify agent session accepts nil worktree-path (default)."
+  (let* ((participant (buzz-participant-create
+                       :id "claude" :display-name "Claude"
+                       :kind 'agent :created-at 1000.0))
+         (session (buzz-agent-session-create
+                   :participant participant
+                   :channel "general")))
+    (should-not (buzz-agent-session-worktree-path session))))
 
 ;;; buzz-test.el ends here
