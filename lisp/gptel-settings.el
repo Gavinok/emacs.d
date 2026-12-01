@@ -1,3 +1,4 @@
+;;; gptel  -*- lexical-binding: t; -*-
 (gptel-make-anthropic "Claude"
   :stream t
   :key (gptel-api-key-from-auth-source "api.anthropic.com"))

@@ -1,0 +1,219 @@
+#!/usr/bin/env bash
+# agent-mail: maildir-style inbox for ACP agents (Claude, Copilot, ...).
+#
+# Storage: $AGENT_MAIL_ROOT/<mailbox>/{tmp,new,cur,held}/<id>.md
+# A message is a header block (Key: value), a blank line, then a markdown body.
+# Delivery into live agent-shell buffers is done by agent-mail.el in Emacs;
+# without Emacs, agents can still poll with `agent-mail inbox`.
+
+set -euo pipefail
+
+ROOT="${AGENT_MAIL_ROOT:-$HOME/.agent-mail}"
+EMACSCLIENT="${AGENT_MAIL_EMACSCLIENT:-emacsclient}"
+
+die() { echo "agent-mail: $*" >&2; exit 1; }
+
+usage() {
+  cat <<'EOF'
+usage: agent-mail <command> [args]
+
+  whoami                         print this agent's mailbox name
+  agents                         list mailboxes (live agent-shell buffers when Emacs is up)
+  send TO[,TO...] [-s SUBJECT] [--no-reply] [-m BODY]
+                                 send a message (body from -m or stdin); prints message id
+  reply ID [-m BODY] [--no-reply]
+                                 reply to message ID in your mailbox (keeps thread)
+  inbox [--all]                  list unread (or all) messages in your mailbox
+  read ID                        print a message and mark it read
+  wait ID [--timeout SECS]       block until a reply to ID arrives, print it, mark read
+  thread ID                      print every message in ID's thread, oldest first
+
+Identity: --from NAME, else $AGENT_MAIL_NAME, else detected by asking Emacs which
+agent-shell buffer owns an ancestor process of this command.
+EOF
+}
+
+valid_name() { [[ "$1" =~ ^[a-z0-9][a-z0-9-]*$ ]]; }
+
+emacs_eval() {
+  command -v "$EMACSCLIENT" >/dev/null 2>&1 || return 1
+  "$EMACSCLIENT" --eval "$1" 2>/dev/null
+}
+
+# emacsclient prints strings as lisp literals; strip the quotes.
+unquote() { sed -e 's/^"//' -e 's/"$//' -e 's/\\n/\n/g' -e 's/\\"/"/g'; }
+
+ancestor_pids() {
+  local pid=$$ out=""
+  while [[ -n "$pid" && "$pid" != 0 && "$pid" != 1 ]]; do
+    out+=" $pid"
+    pid=$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ') || break
+  done
+  echo "$out"
+}
+
+whoami_() {
+  if [[ -n "${FROM:-}" ]]; then echo "$FROM"; return; fi
+  if [[ -n "${AGENT_MAIL_NAME:-}" ]]; then echo "$AGENT_MAIL_NAME"; return; fi
+  local name
+  name=$(emacs_eval "(agent-mail-whoami '($(ancestor_pids)))" | unquote) || true
+  [[ -n "$name" && "$name" != nil ]] || die "cannot determine identity; pass --from NAME or set AGENT_MAIL_NAME"
+  echo "$name"
+}
+
+ensure_box() { mkdir -p "$ROOT/$1"/{tmp,new,cur,held}; }
+
+new_id() { printf '%s-%s' "$(date +%Y%m%dT%H%M%S)" "$(od -An -N3 -tx1 /dev/urandom | tr -d ' \n')"; }
+
+# header FILE KEY -> value
+header() { awk -v k="$2" 'BEGIN{IGNORECASE=1} /^$/{exit} index($0, k": ")==1 {print substr($0, length(k)+3); exit}' "$1"; }
+
+find_msg() { # find_msg MAILBOX ID -> path
+  local f
+  for f in "$ROOT/$1"/{new,cur,held}/"$2".md; do
+    [[ -f "$f" ]] && { echo "$f"; return; }
+  done
+  return 1
+}
+
+read_body() {
+  if [[ -n "${BODY:-}" ]]; then printf '%s\n' "$BODY"
+  elif [[ ! -t 0 ]]; then cat
+  fi
+}
+
+poke() { emacs_eval "(agent-mail-poke \"$1\")" >/dev/null || true; }
+
+deliver() { # deliver TO FROM SUBJECT THREAD IN_REPLY_TO HOPS EXPECTS BODYFILE -> id
+  local to=$1 id tmp
+  valid_name "$to" || die "bad mailbox name: $to"
+  ensure_box "$to"
+  id=$(new_id)
+  tmp="$ROOT/$to/tmp/$id.md"
+  {
+    echo "Message-Id: $id"
+    echo "From: $2"
+    echo "To: $to"
+    echo "Date: $(date -Iseconds)"
+    echo "Subject: $3"
+    echo "Thread: ${4:-$id}"
+    [[ -n "$5" ]] && echo "In-Reply-To: $5"
+    echo "Hops: $6"
+    echo "Expects-Reply: $7"
+    echo
+    cat "$8"
+  } >"$tmp"
+  mv "$tmp" "$ROOT/$to/new/$id.md"   # atomic publish
+  poke "$to"
+  echo "$id"
+}
+
+parse_common() {
+  ARGS=()
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -s|--subject) SUBJECT=$2; shift 2 ;;
+      -m|--message) BODY=$2; shift 2 ;;
+      --from) FROM=$2; shift 2 ;;
+      --no-reply) EXPECTS=no; shift ;;
+      --timeout) TIMEOUT=$2; shift 2 ;;
+      --all) ALL=1; shift ;;
+      -h|--help) usage; exit 0 ;;
+      *) ARGS+=("$1"); shift ;;
+    esac
+  done
+}
+
+cmd=${1:-}; [[ $# -gt 0 ]] && shift
+SUBJECT="" BODY="" FROM="" EXPECTS=yes TIMEOUT=600 ALL=""
+parse_common "$@"
+set -- "${ARGS[@]+"${ARGS[@]}"}"
+
+case "$cmd" in
+  whoami) whoami_ ;;
+
+  agents)
+    out=$(emacs_eval "(agent-mail-agents-string)" | unquote) || true
+    if [[ -n "$out" && "$out" != nil ]]; then
+      printf '%s\n' "$out"
+    else
+      echo "(Emacs not reachable; listing mailbox directories)"
+      ls -1 "$ROOT" 2>/dev/null || true
+    fi ;;
+
+  send)
+    [[ $# -ge 1 ]] || die "send: missing recipient"
+    me=$(whoami_); body=$(mktemp); trap 'rm -f "$body"' EXIT
+    read_body >"$body"
+    [[ -s "$body" ]] || die "send: empty body (use -m or stdin)"
+    IFS=, read -ra tos <<<"$1"
+    for to in "${tos[@]}"; do
+      [[ "$to" == "$me" ]] && die "refusing to send to yourself"
+      deliver "$to" "$me" "${SUBJECT:-(no subject)}" "" "" 0 "$EXPECTS" "$body"
+    done ;;
+
+  reply)
+    [[ $# -ge 1 ]] || die "reply: missing message id"
+    me=$(whoami_)
+    orig=$(find_msg "$me" "$1") || die "no message $1 in mailbox $me"
+    to=$(header "$orig" From); thread=$(header "$orig" Thread)
+    hops=$(( $(header "$orig" Hops || echo 0) + 1 ))
+    subj=$(header "$orig" Subject); [[ "$subj" == Re:* ]] || subj="Re: $subj"
+    body=$(mktemp); trap 'rm -f "$body"' EXIT
+    read_body >"$body"
+    [[ -s "$body" ]] || die "reply: empty body (use -m or stdin)"
+    # Mark the original read now that it is answered.
+    [[ "$orig" == */new/* ]] && mv "$orig" "${orig/\/new\//\/cur\/}"
+    deliver "$to" "$me" "${SUBJECT:-$subj}" "$thread" "$1" "$hops" "$EXPECTS" "$body" ;;
+
+  inbox)
+    me=$(whoami_); ensure_box "$me"
+    dirs=("$ROOT/$me/new"); [[ -n "$ALL" ]] && dirs+=("$ROOT/$me/cur")
+    found=""
+    # Oldest first across new/ and cur/: ids start with a timestamp.
+    for f in $(for d in "${dirs[@]}"; do ls -1 "$d"/*.md 2>/dev/null; done \
+               | awk -F/ '{print $NF "\t" $0}' | sort | cut -f2); do
+      found=1
+      state="unread"; [[ "$f" == */cur/* ]] && state="read"
+      printf '%s  %-6s  from %-28s  %s\n' "$(basename "$f" .md)" "$state" \
+        "$(header "$f" From)" "$(header "$f" Subject)"
+    done
+    [[ -n "$found" ]] || echo "(no messages)" ;;
+
+  read)
+    [[ $# -ge 1 ]] || die "read: missing message id"
+    me=$(whoami_)
+    f=$(find_msg "$me" "$1") || die "no message $1 in mailbox $me"
+    cat "$f"
+    [[ "$f" == */new/* ]] && mv "$f" "${f/\/new\//\/cur\/}"
+    true ;;
+
+  wait)
+    [[ $# -ge 1 ]] || die "wait: missing message id"
+    me=$(whoami_); ensure_box "$me"
+    deadline=$(( $(date +%s) + TIMEOUT ))
+    while (( $(date +%s) < deadline )); do
+      for f in "$ROOT/$me/new"/*.md; do
+        [[ -f "$f" ]] || continue
+        if [[ "$(header "$f" In-Reply-To)" == "$1" ]]; then
+          cat "$f"; mv "$f" "$ROOT/$me/cur/"; exit 0
+        fi
+      done
+      sleep 2
+    done
+    die "timed out after ${TIMEOUT}s waiting for a reply to $1 (it will still be delivered later)" ;;
+
+  thread)
+    [[ $# -ge 1 ]] || die "thread: missing message id"
+    me=$(whoami_)
+    f=$(find_msg "$me" "$1") || die "no message $1 in mailbox $me"
+    t=$(header "$f" Thread)
+    grep -l -s -x "Thread: $t" "$ROOT"/*/{new,cur}/*.md | while read -r m; do
+      echo "$(header "$m" Date) $m"
+    done | sort | cut -d' ' -f2- | while read -r m; do
+      cat "$m"; echo; echo "----"
+    done ;;
+
+  ""|-h|--help|help) usage ;;
+  *) die "unknown command: $cmd (see --help)" ;;
+esac

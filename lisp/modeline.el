@@ -1,4 +1,4 @@
-;; determine the focused window
+;; determine the focused window  -*- lexical-binding: t; -*-
 (defvar cogent-line-selected-window (frame-selected-window))
 (defun cogent-line-set-selected-window (&rest _args)
   (when (not (minibuffer-window-active-p (frame-selected-window)))

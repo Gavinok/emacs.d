@@ -1242,7 +1242,7 @@ Binds `db' to the database handle and `buf' to the channel buffer."
                       :shell-buffer buf2
                       :channel "general")))
       (unwind-protect
-          (progn
+          (let ((buzz-broadcast-policy 'all))
             (push session1 buzz--agents)
             (push session2 buzz--agents)
             (cl-letf (((symbol-function 'shell-maker-submit)
@@ -1327,11 +1327,13 @@ Binds `db' to the database handle and `buf' to the channel buffer."
                               :timestamp 2000.0))
     (let ((prompt (buzz--agent-context-prompt "general" "Hello agents" "Claude")))
       (should (stringp prompt))
-      (should (string-match-p "You are Claude" prompt))
+      (should (string-match-p "You: Claude" prompt))
       (should (string-match-p "#general" prompt))
       (should (string-match-p "Hello agents" prompt))
       (should (string-match-p "Hi there" prompt))
-      (should (string-match-p "Be concise" prompt)))))
+      (should (string-match-p "concise" prompt))
+      (should (string-match-p "Don't prefix" prompt))
+      (should (string-match-p "Participants:" prompt)))))
 
 (ert-deftest test-buzz-agent-dispatch-no-agents ()
   "Verify dispatch with no agents is a no-op."
@@ -1408,7 +1410,7 @@ Binds `db' to the database handle and `buf' to the channel buffer."
           (kill-buffer fake-buf))))))
 
 (ert-deftest test-buzz-dispatch-sends-context-only-first-time ()
-  "Verify first dispatch sends full context, subsequent sends bare message."
+  "Verify first dispatch sends full context, subsequent sends preamble."
   (buzz-test-with-channel "general"
     (let* ((participant (buzz-participant-create
                          :id "claude" :display-name "Claude"
@@ -1427,14 +1429,16 @@ Binds `db' to the database handle and `buf' to the channel buffer."
                          (push (plist-get args :input) dispatched-texts))))
               ;; First dispatch — full context
               (buzz--dispatch-to-agents "general" "first msg")
-              ;; Second dispatch — bare message
+              ;; Second dispatch — lightweight preamble
               (buzz--dispatch-to-agents "general" "second msg")
               (setq dispatched-texts (nreverse dispatched-texts))
-              ;; First should have full context
-              (should (string-match-p "Recent messages" (nth 0 dispatched-texts)))
+              ;; First should have full context with concise instruction
+              (should (string-match-p "concise" (nth 0 dispatched-texts)))
               (should (string-match-p "#general" (nth 0 dispatched-texts)))
-              ;; Second should be bare
-              (should-not (string-match-p "Recent messages" (nth 1 dispatched-texts)))
+              ;; Second should have preamble (not full context)
+              (should-not (string-match-p "concise" (nth 1 dispatched-texts)))
+              (should (string-match-p "\\[#general" (nth 1 dispatched-texts)))
+              (should (string-match-p "You: claude" (nth 1 dispatched-texts)))
               (should (string-match-p "second msg" (nth 1 dispatched-texts)))))
         (when (buffer-live-p fake-buf)
           (kill-buffer fake-buf))))))
@@ -1780,7 +1784,7 @@ Binds `db' to the database handle and `buf' to the channel buffer."
                          (push (plist-get args :input) dispatched-texts))))
               (buzz--dispatch-to-agents "general" "hello agent")
               (should (= (length dispatched-texts) 1))
-              (should (string-match-p "Recent messages"
+              (should (string-match-p "concise"
                                       (car dispatched-texts)))))
         (kill-buffer fake-buf)))))
 
@@ -1981,11 +1985,11 @@ Binds `db' to the database handle and `buf' to the channel buffer."
             (let ((prompt (buzz--agent-context-prompt
                            "myproject/feat" "hello" "Claude")))
               (should (stringp prompt))
-              (should (string-match-p "You are Claude" prompt))
+              (should (string-match-p "You: Claude" prompt))
               (should (string-match-p "#myproject/feat" prompt))
               ;; Should include project and branch
               (should (string-match-p "Project:.*myproject" prompt))
-              (should (string-match-p "Branch:.*feat" prompt)))))
+              (should (string-match-p "@ feat" prompt)))))
       (when (buffer-live-p buf) (kill-buffer buf))
       (buzz-db-close)
       (delete-file db-file)
@@ -1998,9 +2002,8 @@ Binds `db' to the database handle and `buf' to the channel buffer."
   "Verify context prompt omits project/branch for plain channels."
   (buzz-test-with-channel "general"
     (let ((prompt (buzz--agent-context-prompt "general" "hello" "Claude")))
-      (should (string-match-p "You are Claude" prompt))
-      (should-not (string-match-p "Project:" prompt))
-      (should-not (string-match-p "Branch:" prompt)))))
+      (should (string-match-p "You: Claude" prompt))
+      (should-not (string-match-p "Project:" prompt)))))
 
 (ert-deftest test-buzz-worktree-cleanup-on-agent-cleanup ()
   "Verify worktree-delete is called during agent cleanup when session has worktree-path."
@@ -2052,5 +2055,263 @@ Binds `db' to the database handle and `buf' to the channel buffer."
                    :participant participant
                    :channel "general")))
     (should-not (buzz-agent-session-worktree-path session))))
+
+;;;; Dispatch Depth Limit Tests
+
+(ert-deftest test-buzz-dispatch-depth-limit-stops-chain ()
+  "Verify dispatch stops when depth limit reached."
+  (buzz-test-with-channel "general"
+    (let* ((dispatch-count 0)
+           (fake-buf (get-buffer-create "*buzz-test-depth-a*"))
+           (session (buzz-agent-session-create
+                     :participant (buzz-participant-create
+                                  :id "Claude" :display-name "Claude"
+                                  :kind 'agent :created-at 1000.0)
+                     :shell-buffer fake-buf
+                     :channel "general"))
+           (buzz-max-dispatch-depth 1))
+      (unwind-protect
+          (progn
+            (push session buzz--agents)
+            (cl-letf (((symbol-function 'shell-maker-submit)
+                       (lambda (&rest _) (cl-incf dispatch-count))))
+              ;; First dispatch at depth 0 — should work
+              (setq buzz--dispatch-depth 0)
+              (buzz--dispatch-to-agents "general" "@Claude hello")
+              (should (= dispatch-count 1))
+              ;; Second dispatch at depth 1 — should be blocked
+              (buzz--dispatch-to-agents "general" "@Claude again")
+              (should (= dispatch-count 1))))
+        (when (buffer-live-p fake-buf)
+          (kill-buffer fake-buf))))))
+
+(ert-deftest test-buzz-dispatch-depth-resets-on-human-input ()
+  "Verify human message resets dispatch depth to 0."
+  (buzz-test-with-channel "general"
+    (setq buzz--dispatch-depth 5)
+    (let* ((fake-buf (get-buffer-create "*buzz-test-depth-reset*"))
+           (session (buzz-agent-session-create
+                     :participant (buzz-participant-create
+                                  :id "Claude" :display-name "Claude"
+                                  :kind 'agent :created-at 1000.0)
+                     :shell-buffer fake-buf
+                     :channel "general")))
+      (unwind-protect
+          (progn
+            (push session buzz--agents)
+            (cl-letf (((symbol-function 'shell-maker-submit)
+                       (lambda (&rest _))))
+              ;; Simulate human sending message
+              (goto-char (point-max))
+              (insert "hello")
+              (buzz-send-input)
+              ;; Depth should have been reset before dispatch
+              ;; dispatch increments to 1, so depth is now 1
+              (should (= buzz--dispatch-depth 1))))
+        (when (buffer-live-p fake-buf)
+          (kill-buffer fake-buf))))))
+
+;;;; Broadcast Policy Tests
+
+(ert-deftest test-buzz-dispatch-primary-policy ()
+  "Verify primary policy dispatches only to first-invited agent."
+  (buzz-test-with-channel "general"
+    (let* ((dispatched-to nil)
+           (buf1 (get-buffer-create "*buzz-test-primary-a*"))
+           (buf2 (get-buffer-create "*buzz-test-primary-b*"))
+           (session1 (buzz-agent-session-create
+                      :participant (buzz-participant-create
+                                   :id "Claude" :display-name "Claude"
+                                   :kind 'agent :created-at 1000.0)
+                      :shell-buffer buf1
+                      :channel "general"))
+           (session2 (buzz-agent-session-create
+                      :participant (buzz-participant-create
+                                   :id "Gemini" :display-name "Gemini"
+                                   :kind 'agent :created-at 1000.0)
+                      :shell-buffer buf2
+                      :channel "general"))
+           (buzz-broadcast-policy 'primary))
+      (unwind-protect
+          (progn
+            ;; Push in invite order: Claude first, then Gemini
+            (push session1 buzz--agents)
+            (push session2 buzz--agents)
+            ;; Claude is last in list (first invited) = primary
+            (cl-letf (((symbol-function 'shell-maker-submit)
+                       (lambda (&rest _)
+                         (push (buffer-name (current-buffer)) dispatched-to))))
+              (buzz--dispatch-to-agents "general" "hello everyone")
+              (should (= (length dispatched-to) 1))
+              (should (equal (car dispatched-to) "*buzz-test-primary-a*"))))
+        (kill-buffer buf1)
+        (kill-buffer buf2)))))
+
+(ert-deftest test-buzz-dispatch-none-policy ()
+  "Verify none policy requires explicit @mention."
+  (buzz-test-with-channel "general"
+    (let* ((dispatch-count 0)
+           (buf1 (get-buffer-create "*buzz-test-none-a*"))
+           (session1 (buzz-agent-session-create
+                      :participant (buzz-participant-create
+                                   :id "Claude" :display-name "Claude"
+                                   :kind 'agent :created-at 1000.0)
+                      :shell-buffer buf1
+                      :channel "general"))
+           (buzz-broadcast-policy 'none))
+      (unwind-protect
+          (progn
+            (push session1 buzz--agents)
+            (cl-letf (((symbol-function 'shell-maker-submit)
+                       (lambda (&rest _) (cl-incf dispatch-count))))
+              ;; No mention + none policy → no dispatch
+              (buzz--dispatch-to-agents "general" "hello everyone")
+              (should (= dispatch-count 0))
+              ;; With mention → dispatch
+              (buzz--dispatch-to-agents "general" "@Claude hello")
+              (should (= dispatch-count 1))))
+        (kill-buffer buf1)))))
+
+;;;; Lightweight Preamble Tests
+
+(ert-deftest test-buzz-lightweight-preamble-format ()
+  "Verify preamble contains channel, agent name, and participants."
+  (buzz-test-with-channel "general"
+    (buzz-db-add-participant db "general"
+                            (buzz-participant-create
+                             :id "Claude" :display-name "Claude"
+                             :kind 'agent :created-at 1000.0))
+    (let ((preamble (buzz--lightweight-preamble "general" "Claude")))
+      (should (string-match-p "\\[#general" preamble))
+      (should (string-match-p "You: Claude" preamble))
+      (should (string-match-p "Participants:" preamble)))))
+
+;;;; Unseen Message Tests
+
+(ert-deftest test-buzz-unseen-messages-only-new ()
+  "Verify unseen messages returns only events after last-seen-event-id."
+  (buzz-test-with-channel "general"
+    (let* ((participant (buzz-participant-create
+                         :id "Claude" :display-name "Claude"
+                         :kind 'agent :created-at 1000.0))
+           (session (buzz-agent-session-create
+                     :participant participant
+                     :channel "general")))
+      ;; Insert some messages
+      (let ((id1 (buzz-db-insert-event db (buzz-event-create
+                                           :channel "general" :kind 'message
+                                           :author "alice" :body "msg one"
+                                           :timestamp 1000.0)))
+            (id2 (buzz-db-insert-event db (buzz-event-create
+                                           :channel "general" :kind 'message
+                                           :author "bob" :body "msg two"
+                                           :timestamp 2000.0))))
+        ;; Agent has seen up to id1
+        (setf (buzz-agent-session-last-seen-event-id session) id1)
+        (let ((unseen (buzz--unseen-messages "general" session)))
+          ;; Should only see msg two
+          (should (= (length unseen) 1))
+          (should (equal (buzz-event-body (car unseen)) "msg two")))))))
+
+(ert-deftest test-buzz-unseen-messages-excludes-own ()
+  "Verify unseen messages excludes agent's own messages."
+  (buzz-test-with-channel "general"
+    (let* ((participant (buzz-participant-create
+                         :id "Claude" :display-name "Claude"
+                         :kind 'agent :created-at 1000.0))
+           (session (buzz-agent-session-create
+                     :participant participant
+                     :channel "general")))
+      (buzz-db-insert-event db (buzz-event-create
+                                :channel "general" :kind 'message
+                                :author "Claude" :body "my own msg"
+                                :timestamp 1000.0))
+      (buzz-db-insert-event db (buzz-event-create
+                                :channel "general" :kind 'message
+                                :author "alice" :body "other msg"
+                                :timestamp 2000.0))
+      (let ((unseen (buzz--unseen-messages "general" session)))
+        ;; Should only see alice's message, not Claude's own
+        (should (= (length unseen) 1))
+        (should (equal (buzz-event-body (car unseen)) "other msg"))))))
+
+;;;; Thread parent-id Tests
+
+(ert-deftest test-buzz-chained-dispatch-sets-parent-id ()
+  "Verify agent response chaining sets parent-id on dispatched event."
+  (buzz-test-with-channel "general"
+    (let* ((submitted-prompt nil)
+           (buf1 (get-buffer-create "*buzz-test-thread-a*"))
+           (buf2 (get-buffer-create "*buzz-test-thread-b*"))
+           (session1 (buzz-agent-session-create
+                      :participant (buzz-participant-create
+                                   :id "Claude" :display-name "Claude"
+                                   :kind 'agent :created-at 1000.0)
+                      :shell-buffer buf1
+                      :channel "general"))
+           (session2 (buzz-agent-session-create
+                      :participant (buzz-participant-create
+                                   :id "Gemini" :display-name "Gemini"
+                                   :kind 'agent :created-at 1000.0)
+                      :shell-buffer buf2
+                      :channel "general")))
+      (unwind-protect
+          (progn
+            (push session1 buzz--agents)
+            (push session2 buzz--agents)
+            ;; Claude responds mentioning Gemini
+            (setf (buzz-agent-session-pending-text session1)
+                  "Hey @Gemini check this")
+            (cl-letf (((symbol-function 'shell-maker-submit)
+                       (lambda (&rest args)
+                         (setq submitted-prompt (plist-get args :input))))
+                      ((symbol-function 'agent-shell-markdown-replace-markup)
+                       (lambda ())))
+              (buzz--agent-on-turn-complete session1 (current-buffer))
+              ;; Gemini should have current-parent-id set
+              ;; (it was set before shell-maker-submit was called)
+              ;; Check the event in DB has parent-id
+              (let* ((events (buzz-db-get-events db "general"))
+                     (claude-event (car events)))
+                ;; Claude's event was inserted with no parent
+                (should-not (buzz-event-parent-id claude-event)))))
+        (kill-buffer buf1)
+        (kill-buffer buf2)))))
+
+(ert-deftest test-buzz-turn-complete-uses-and-clears-parent-id ()
+  "Verify turn-complete sets parent-id on event and clears it after."
+  (buzz-test-with-channel "general"
+    (let* ((buf1 (get-buffer-create "*buzz-test-parent-clear*"))
+           (session (buzz-agent-session-create
+                     :participant (buzz-participant-create
+                                  :id "Claude" :display-name "Claude"
+                                  :kind 'agent :created-at 1000.0)
+                     :shell-buffer buf1
+                     :channel "general")))
+      (unwind-protect
+          (progn
+            (push session buzz--agents)
+            ;; Insert a real parent event so FK constraint is satisfied
+            (let ((parent-event-id
+                   (buzz-db-insert-event db (buzz-event-create
+                                            :channel "general" :kind 'message
+                                            :author "alice" :body "parent msg"
+                                            :timestamp 1000.0))))
+              ;; Pre-set a parent-id (as if dispatch set it)
+              (setf (buzz-agent-session-current-parent-id session) parent-event-id))
+            (setf (buzz-agent-session-pending-text session) "response text")
+            (cl-letf (((symbol-function 'shell-maker-submit)
+                       (lambda (&rest _)))
+                      ((symbol-function 'agent-shell-markdown-replace-markup)
+                       (lambda ())))
+              (buzz--agent-on-turn-complete session (current-buffer))
+              ;; parent-id should be cleared after turn complete
+              (should-not (buzz-agent-session-current-parent-id session))
+              ;; Event in DB should have a parent-id (the parent event)
+              (let* ((events (buzz-db-get-events db "general"))
+                     ;; First event is alice's parent, second is Claude's response
+                     (response-event (nth 1 events)))
+                (should (integerp (buzz-event-parent-id response-event))))))
+        (kill-buffer buf1)))))
 
 ;;; buzz-test.el ends here

@@ -30,7 +30,7 @@
   (setq interprogram-cut-function 'wls-copy))
 
 (setq initial-scratch-message nil
-      initial-major-mode 'emacs-lisp-mode
+      initial-major-mode 'org-mode
       inhibit-startup-screen t)
 
 (defvar file-name-handler-alist-old file-name-handler-alist)
@@ -39,7 +39,9 @@
 (add-hook 'after-init-hook
           #'(lambda ()
               (setq file-name-handler-alist file-name-handler-alist-old)
-              (setq gc-cons-threshold (* 2 1000 1000))
+              ;; 64 MB: fewer collections. Each one walks the whole heap
+              ;; (about 400 MB in a long session), so pauses are long.
+              (setq gc-cons-threshold (* 64 1024 1024))
               (setq gc-cons-percentage 0.1))
           t)
 ;;; Backups
@@ -210,14 +212,13 @@ If no binding is captured section of regex is found for a BINDING an error is si
   (defun my/scroll-down (_arg)
     "Move cursor down half a screen ARG times."
     (interactive "p")
-    (let ((dist (/ (window-height) 2)))
-      (forward-line dist)))
+    (line-move (/ (window-height) 2) t))
 
   (defun my/scroll-up (_arg)
     "Move cursor up half a screen ARG times."
     (interactive "p")
-    (let ((dist (/ (window-height) 2)))
-      (forward-line (- dist))))
+    (line-move (- (/ (window-height) 2)) t))
+
 
   (defun my/shell-command-on-file (command)
     "Execute COMMAND asynchronously on the current file."
@@ -450,14 +451,18 @@ Depends on the `gh' commandline tool"
     :ensure nil
     :vc (:url "https://github.com/ArthurHeymans/emacs-tramp-rpc"
               :rev :newest
-              :lisp-dir "lisp"))
+              :lisp-dir "lisp")
+    :custom
+    (tramp-rpc-deploy-git-build-policy 'release))
 
   ;; For using local lsp's with tramp
   ;; (add-to-list 'tramp-remote-path 'tramp-own-remote-path)
   ;; recentf
   (setopt recentf-make-menu-items 150)
   (setopt recentf-make-saved-items 150)
+  (setq pixel-scroll-precision-interpolate-page t)
   (pixel-scroll-precision-mode t))
+
 
 (use-package time
   :init
@@ -576,7 +581,7 @@ Depends on the `gh' commandline tool"
   :bind (("M-SPC" . cycle-spacing)))
 ;;; TERMINAL SETTINGS
 (when my/is-terminal
-  
+
   (progn (set-face-background 'default "undefinded")
          (add-to-list 'term-file-aliases
                       '("st-256color" . "xterm-256color"))
@@ -647,8 +652,8 @@ Depends on the `gh' commandline tool"
          ("M-X"         . consult-mode-command)
          :map minibuffer-local-map
          ("M-r" . consult-history)
-         :map Info-mode-map
-         ("M-g i" . consult-info)
+         ;; :map Info-mode-map
+         ;; ("M-g i" . consult-info)
          :map org-mode-map
          ("M-g i"  . consult-org-heading))
   :custom
@@ -685,11 +690,10 @@ Depends on the `gh' commandline tool"
     "Start indexing deamon if there is not one running already.
 This way our searches are kept up to date"
     (interactive)
-    (let ((recollindex-buffer "*RECOLLINDEX*"))
-      (unless (process-live-p (get-buffer-process (get-buffer recollindex-buffer)))
-        (make-process :name "recollindex"
-                      :buffer recollindex-buffer
-                      :command '("recollindex" "-m" "-D")))))
+    (unless (process-live-p (get-buffer-process (get-buffer recollindex-buffer)))
+      (make-process :name "recollindex"
+                    :buffer recollindex-buffer
+                    :command '("recollindex" "-m" "-D"))))
   (eval-after-load 'consult-recoll
     (my/recoll-index))
 
@@ -837,48 +841,49 @@ If given, use INITIAL as the starting point of the query."
   (completion-preview-minimum-symbol-length 1))
 
 ;;;; Code Completion
-(use-package corfu
-  ;; :disabled
-  :ensure t
-  ;; Optional customization
-  :custom
-  (corfu-cycle t)                 ; Allows cycling through candidates
-  (corfu-auto t)                  ; Enable auto completion
-  (corfu-auto-prefix 10)
-  (corfu-auto-trigger ".")
-  (corfu-auto-delay 0.1)
-  (corfu-popupinfo-delay '(0.5 . 0.2))
-  (corfu-preview-current 'insert) ; insert previewed candidate
-  (corfu-preselect 'prompt)
-  (corfu-on-exact-match nil)      ; Don't auto expand tempel snippets
-  ;; Optionally use TAB for cycling, default is `corfu-complete'.
-  :bind (:map corfu-map
-              ("M-SPC"      . corfu-insert-separator)
-              ("TAB"        . corfu-next)
-              ([tab]        . corfu-next)
-              ("S-TAB"      . corfu-previous)
-              ([backtab]    . corfu-previous)
-              ("S-<return>" . corfu-insert)
-              ("RET"        . nil))
+;; (use-package corfu
+;;   ;; :disabled
+;;   :ensure t
+;;   ;; Optional customization
+;;   :custom
+;;   (corfu-cycle t)                 ; Allows cycling through candidates
+;;   (corfu-auto t)                  ; Enable auto completion
+;;   (corfu-auto-prefix 10)
+;;   (corfu-auto-trigger ".")
+;;   (corfu-auto-delay 0.1)
+;;   (corfu-popupinfo-delay '(0.5 . 0.2))
+;;   (corfu-preview-current 'insert) ; insert previewed candidate
+;;   (corfu-preselect 'prompt)
+;;   (corfu-on-exact-match nil)      ; Don't auto expand tempel snippets
+;;   ;; Optionally use TAB for cycling, default is `corfu-complete'.
+;;   :bind (:map corfu-map
+;;               ("M-SPC"      . corfu-insert-separator)
+;;               ("TAB"        . corfu-next)
+;;               ([tab]        . corfu-next)
+;;               ("S-TAB"      . corfu-previous)
+;;               ([backtab]    . corfu-previous)
+;;               ("S-<return>" . corfu-insert)
+;;               ("RET"        . nil))
 
-  :init
-  (global-corfu-mode)
-  (corfu-history-mode)
-  (corfu-popupinfo-mode)) ; Popup completion info
+;;   :init
+;;   (global-corfu-mode)
+;;   (corfu-history-mode)
+;;   (corfu-popupinfo-mode))
+                                        ; popup completion info
 
 (use-package cape
   :ensure t
   :defer 10
   :bind ("C-c f" . cape-file)
   :init
-  ;; Add `completion-at-point-functions', used by `completion-at-point'.
+  ;; add `completion-at-point-functions', used by `completion-at-point'.
   (defun my/add-shell-completion ()
     (interactive)
     (add-to-list 'completion-at-point-functions 'cape-history)
     (add-to-list 'completion-at-point-functions 'pcomplete-completions-at-point))
   (add-hook 'shell-mode-hook #'my/add-shell-completion nil t)
   :config
-  ;; Make capfs composable
+  ;; make capfs composable
   (advice-add #'eglot-completion-at-point :around #'cape-wrap-nonexclusive)
   (advice-add #'comint-completion-at-point :around #'cape-wrap-nonexclusive)
 
@@ -990,6 +995,9 @@ If given, use INITIAL as the starting point of the query."
 ;;; Git
 (use-package magit
   :bind (("C-x v SPC" . magit-status)
+         :map magit-status-mode-map
+         ("k" . nil)
+         ("kk" . magit-delete-thing)
          :map project-prefix-map
          ("m" . project-magit))
   :commands (magit project-magit)
@@ -1235,7 +1243,7 @@ If given, use INITIAL as the starting point of the query."
 
   ;; Auto focus compilation buffer
   (add-hook 'compilation-finish-functions 'finish-focus-comp)
-  (add-hook 'compilation-start-hook 'finish-focus-comp)
+  (remove-hook 'compilation-start-hook 'finish-focus-comp)
 
   (defun finish-focus-comp (&optional buf-or-proc arg2)
     (let* ((comp-buf (if (processp buf-or-proc)
@@ -1266,22 +1274,23 @@ If given, use INITIAL as the starting point of the query."
           '(("home"
              ("Windows" (and (mode . exwm-mode)
                              (not (name . "qutebrowser"))))
-             ("Qutebrowser" (name . "qutebrowser"))
-             ("Shells" (mode . shell-mode))
+             ("Shells" (or (mode . shell-mode)
+                           (mode . eat-mode)))
              ("emacs-config" (or (filename . ".emacs.d")
                                  (filename . "emacs-config")))
 
+             ("Agents" (mode . agent-shell-mode))
+             ("Magit" (name . "*magit"))
              ("Web Dev" (or (mode . html-mode)
                             (mode . css-mode)))
-             ("Magit" (name . "*magit"))
              ("Help" (or (name . "*Help*")
                          (name . "*Apropos*")
                          (name . "*info*")))
+             ("Qutebrowser" (name . "qutebrowser"))
              ("Browser" (mode . eaf-mode))
              ("Ement" (name . "*Ement *"))
              ("Org" (or (mode . org-mode)
-                        (filename . "OrgMode")))
-             ("Agents" (mode . agent-shell-mode)))))
+                        (filename . "OrgMode"))))))
   (add-hook 'ibuffer-mode-hook
             (lambda ()
               (ibuffer-switch-to-saved-filter-groups "home"))))
@@ -1579,6 +1588,9 @@ If given, use INITIAL as the starting point of the query."
     ;; For some reason python3 is not working with readline native completion
     (setopt python-shell-completion-native-enable nil)
     :config
+    (with-eval-after-load 'eglot
+      (add-to-list 'eglot-server-programs
+                   '((python-mode python-ts-mode) . ("rass" "basedruff"))))
     (with-eval-after-load 'compile
       (add-to-list 'compilation-error-regexp-alist 'pyright)
       (add-to-list 'compilation-error-regexp-alist-alist
@@ -1631,8 +1643,11 @@ If given, use INITIAL as the starting point of the query."
 
   (use-package purescript-mode :ensure t :mode "\\.purs\\'"
     :hook ((purescript-mode . purescript-indent-mode)
-           (purescript-mode . turn-on-purescript-unicode-input-method))
+           (purescript-mode . turn-on-purescript-unicode-input-method)
+           (purescript-mode . purescript-setup-flymake-backend))
     :config
+    ;; Build (iris or spago) and purescript-linter checks for Flymake
+    (load (locate-user-emacs-file "lisp/purescript-flymake.el"))
     ;; TODO add compilation-error-regexp-alist for purs
     (use-package psci
       :ensure t
@@ -1645,11 +1660,31 @@ If given, use INITIAL as the starting point of the query."
       (with-eval-after-load 'eglot
         (add-to-list 'eglot-server-programs
                      `(purescript-mode . ,(eglot-alternatives
-                                           '(("purescript-analyzer")
+                                           ;; https://github.com/joaotavora/rassumfrassum
+                                           '(("rass" "--"
+                                              "iris" "lsp" "--stdio"
+                                              "--"
+                                              "npx" "purelint-lsp"
+                                              "--"
+                                              "tailwindcss-language-server" "--stdio")
+                                             ("iris" "lsp" "--stdio")
                                              ("purescript-language-server" "--stdio"))))))
       (defun run-purescript ()
+        "Start psci from the directory holding spago.yaml, with the
+project's own spago (the system one is too old)."
         (interactive)
-        (call-interactively 'psci))
+        (let* ((root (or (locate-dominating-file default-directory "spago.yaml")
+                         (read-directory-name "Project root: ")))
+               (default-directory root)
+               (psci/spago-path (let ((local (expand-file-name "node_modules/.bin/spago" root)))
+                                  (if (file-executable-p local) local psci/spago-path))))
+          (psci root)))
+      ;; spago prints progress lines too, and process-lines merges them in
+      (defun my/psci-source-p (source)
+        (string-suffix-p ".purs" source))
+      (advice-add 'psci--cleanup-sources-filter-predicate! :override #'my/psci-source-p)
+      ;; purs repl insists on psci-support, which spago installs but doesn't list
+      (setq psci/arguments '("src/**/*.purs" ".spago/p/psci-support-*/src/**/*.purs"))
       (defun purescript-switch-to-psci ()
         (interactive)
         (switch-to-buffer-other-window "*psci*"))
@@ -1884,7 +1919,7 @@ If given, use INITIAL as the starting point of the query."
   (setopt electric-indent-functions
           '((lambda (inserted-char)
               "Treat non hanging indents in python and haskell as the end of an expression."
-              (when (member major-mode `(python-ts-mode haskell-mode))
+              (when (member major-mode `(python-ts-mode haskell-mode purescript-mode))
                 ;; Do not auto-indent after inserting any empty line
                 (when (save-excursion
                         (previous-line)
@@ -1895,43 +1930,43 @@ If given, use INITIAL as the starting point of the query."
                   'no-indent)))))
   )
 
-(use-package emmet-mode
-  :ensure t
-  :hook ((js-jsx-mode typescript-mode tsx-ts-mode) emmet-jsx-major-modes)
-  :bind
-  ("C-j" . emmet-expand-line)
-  (:map emmet-mode-keymap
-        ("TAB" . emmet-next-edit-point)
-        ("<backtab>" . emmet-prev-edit-point))
-  :config
-  (defun my/emmet-expand-capf ()
-    (let ((bounds (bounds-of-thing-at-point 'symbol))
-          (tap (thing-at-point 'symbol)))
-      (list (car bounds) (cdr bounds)
-            ;; Just return the symbol at point to so completion will be possible
-            ;; TODO Determine if there is a less hacky option
-            (lambda (string pred action) (list (thing-at-point 'symbol)))
-            ;; Annotate with what emmet expands to
-            ;; TODO find a way for this to show since right now
-            ;; corfu doesn't display this on a single completion
-            :annotation-function (lambda (str) (emmet-transform str))
-            ;; Don't try to complete with emmet if there is no possible
-            ;; expansion
-            :predicate (not (string= (emmet-transform tap)
-                                     tap))
-            ;; Expand Emmet Template On Match
-            :exit-function (lambda (str status)
-                             (when (eql status 'finished)
-			       (emmet-expand-line nil)))
-            ;; Allow for other completions to follow
-            :exlcusive 'no)))
+;; (use-package emmet-mode
+;;   :ensure t
+;;   :hook ((js-jsx-mode typescript-mode tsx-ts-mode) emmet-jsx-major-modes)
+;;   :bind
+;;   ("c-j" . emmet-expand-line)
+;;   (:map emmet-mode-keymap
+;;         ("tab" . emmet-next-edit-point)
+;;         ("<backtab>" . emmet-prev-edit-point))
+;;   :config
+;;   (defun my/emmet-expand-capf ()
+;;     (let ((bounds (bounds-of-thing-at-point 'symbol))
+;;           (tap (thing-at-point 'symbol)))
+;;       (list (car bounds) (cdr bounds)
+;;             ;; just return the symbol at point to so completion will be possible
+;;             ;; todo determine if there is a less hacky option
+;;             (lambda (string pred action) (list (thing-at-point 'symbol)))
+;;             ;; annotate with what emmet expands to
+;;             ;; todo find a way for this to show since right now
+;;             ;; corfu doesn't display this on a single completion
+;;             :annotation-function (lambda (str) (emmet-transform str))
+;;             ;; don't try to complete with emmet if there is no possible
+;;             ;; expansion
+;;             :predicate (not (string= (emmet-transform tap)
+;;                                      tap))
+;;             ;; expand emmet template on match
+;;             :exit-function (lambda (str status)
+;;                              (when (eql status 'finished)
+;; 			       (emmet-expand-line nil)))
+;;             ;; allow for other completions to follow
+;;             :exlcusive 'no)))
 
-  (defun emmet-setup-capf ()
-    (setq-local completion-at-point-functions
-                (add-to-list 'completion-at-point-functions
-                             'my/emmet-expand-capf
-                             t)))
-  (add-hook 'emmet-mode-hook 'emmet-setup-capf))
+;;   (defun emmet-setup-capf ()
+;;     (setq-local completion-at-point-functions
+;;                 (add-to-list 'completion-at-point-functions
+;;                              'my/emmet-expand-capf
+;;                              t)))
+;;   (add-hook 'emmet-mode-hook 'emmet-setup-capf))
 
 ;;;; Lisp
 (use-package sly
@@ -2068,6 +2103,18 @@ If given, use INITIAL as the starting point of the query."
          :map flymake-project-diagnostics-mode-map
          ("?" . flymake-show-diagnostic-here))
   :hook (prog-mode . flymake-mode)
+  :init
+  ;; Flymake only runs backends that execute code (compilers, linters
+  ;; from node_modules) in trusted files. Trust my own code, but not the
+  ;; third-party clones in ~/code/repos/.
+  (dolist (dir (append '("~/.emacs.d/" "~/.local/Dropbox/Programming/" "~/worktrees/")
+                       (mapcar (lambda (d) (concat "~/code/" d "/"))
+                               (seq-remove
+                                (lambda (d) (member d '("." ".." "repos")))
+                                (seq-filter
+                                 (lambda (d) (file-directory-p (expand-file-name d "~/code")))
+                                 (ignore-errors (directory-files "~/code")))))))
+    (add-to-list 'trusted-content dir))
   :config
   (defun flymake-show-diagnostic-here (pos &optional other-window)
     "Show the full diagnostic of this error.
@@ -2333,8 +2380,6 @@ Used to see multiline flymake errors"
     (ement-connect :user-id "@gavinok:matrix.org"
                    :password (password-store-get "riot.im/gavinok"))))
 
-(setq pixel-scroll-precision-interpolate-page t)
-
 (keymap-global-set "C-v" #'my/scroll-down)
 (keymap-global-set "M-v" #'my/scroll-up)
 
@@ -2387,6 +2432,15 @@ Used to see multiline flymake errors"
   ;; Ensure gopls will use inlayhints (IDK why I needed to do this manually)
   (setq-default eglot-workspace-configuration
                 '(
+                  :tailwindCSS
+                  (:includeLanguages (:purescript "html")
+                                     :experimental
+                                     (:configFile "tailwind.config.js"
+                                                  :classRegex
+                                                  ["HA\\.class'\\s+(?:\\$\\s*)?\"([^\"]*)\""
+                                                   ["HA\\.class'\\s+\\(([^)]*)\\)" "\"([^\"]*)\""]
+                                                   "classes:\\s*\"([^\"]*)\""
+                                                   "icon\\s+[A-Z][a-zA-Z]*\\s+\"([^\"]*)\""]))
 		  :gopls (
 			  :hints (
 				  :assignVariableTypes t
@@ -2400,7 +2454,8 @@ Used to see multiline flymake errors"
 		  :haskell(
 			   :maxCompletions 40
 			   :checkProject t
-			   :formattingProvider "none")))
+			   :formattingProvider "none"
+                           :plugin (:hlint (:diagnosticsOn t :codeActionsOn t)))))
   :config
   (setopt eglot-confirm-server-edits '((eglot-rename . nil)
 				       (t . maybe-summary)))
@@ -2408,7 +2463,7 @@ Used to see multiline flymake errors"
   ;; Supposedly improves performance
   (setq read-process-output-max 1048576)
   ;; Definitely slow in larger projects
-  (setopt eglot-ignored-server-capabilites '(:documentHighlightProvider))
+  (setopt eglot-ignored-server-capabilities '(:documentHighlightProvider))
 
   ;; My easy way to install eglot servers
   (load (locate-user-emacs-file "lisp/mason.el"))
@@ -2493,9 +2548,9 @@ current workspace."
      '(eglot-booster :url "https://github.com/jdtsmith/eglot-booster")))
   :config
   ;; tricks for improving performance
-  (setopt eglot-events-buffer-config '(:size 1000 :format full)
+  (setopt eglot-events-buffer-config '(:size 0 :format full)
           eglot-autoshutdown t
-          jsonrpc-event-hook nil
+          jsonrpc-event-hook t
           ;; (list #'jsonrpc--log-event)
           )
 
@@ -2623,8 +2678,8 @@ current workspace."
           ("g"   . chatgpt-grammar-correct))
   :config
   (setq gptel-default-mode #'org-mode)
-  (setq gptel-model 'gpt-4o)
-  (setq gptel-backend gptel--openai)
+  (setopt gptel-backend (gptel-make-gh-copilot "Copilot" :host "api.enterprise.githubcopilot.com"))
+  (setopt gptel-model 'claude-sonnet-5.5)
   ;; (load (locate-user-emacs-file "lisp/chatgpt.el"))
   ;; (load (locate-user-emacs-file "lisp/gptel-settings.el"))
   )
@@ -2662,6 +2717,10 @@ current workspace."
   (setopt agent-shell-mcp-servers ;; nil
           (list
            (lambda (&rest _args)
+             `((name . "figma")
+               (type . "http")
+               (url . "https://mcp.figma.com/mcp")))
+           (lambda (&rest _args)
              `((name . "github")
                (command . "docker")
                (args . ("run"
@@ -2679,89 +2738,11 @@ current workspace."
                         ))
                (env . ())))
            (lambda (&rest _args)
-             `((name . "emacs")
-               (command . "socat")
-               (args . ("-" "UNIX-CONNECT:/home/gavinok/.emacs.d/emacs-mcp-server.sock"))
-               (env . ())))
-           (lambda (&rest _args)
              `((name . "context-mode")
                (command . "context-mode")
                (args . ())
                (env . ())))
            ))
-  ;; (use-package mcp-server
-  ;;   :ensure nil
-  ;;   :hook (emacs-startup . mcp-server-start-unix)
-  ;;   :init
-  ;;   (unless (package-installed-p 'emacs-mcp-server)
-  ;;     (package-vc-install
-  ;;      '(mcp-server :url "https://github.com/rpeck/emacs-mcp-server"
-  ;;                   :branch "fix/strip-release-please-version-marker")))
-  ;;   :config
-  ;;   (defun my/mcp-org-search-handler (args)
-  ;;     "Handle search_org_agenda MCP tool call with ARGS."
-  ;;     (let* ((text-query (or (alist-get 'text_query args) ""))
-  ;;            (match (let ((m (alist-get 'match args)))
-  ;;                     (and m (not (string= m "")) m)))
-  ;;            (max-results (or (alist-get 'max_results args) 8))
-  ;;            (query-re (and (not (string-empty-p text-query))
-  ;;                           (regexp-quote text-query)))
-  ;;            (results '())
-  ;;            (total 0))
-  ;;       (unless org-agenda-files
-  ;;         (error "No org-agenda-files configured"))
-  ;;       (catch 'done
-  ;;         (dolist (file (org-agenda-files))
-  ;;           (when (file-exists-p file)
-  ;;             (with-current-buffer (or (find-buffer-visiting file)
-  ;;                                      (find-file-noselect file t))
-  ;;               (org-map-entries
-  ;;                (lambda ()
-  ;;                  (let* ((heading (org-get-heading t t t t))
-  ;;                         (todo (org-get-todo-state))
-  ;;                         (tags (org-get-tags))
-  ;;                         (line (line-number-at-pos)))
-  ;;                    (when (or (null query-re)
-  ;;                              (string-match-p query-re heading))
-  ;;                      (cl-incf total)
-  ;;                      (when (<= total max-results)
-  ;;                        (push (format "- [[file:%s::%s][%s]] (line %d%s%s)"
-  ;;                                      file heading heading line
-  ;;                                      (if todo (format ", %s" todo) "")
-  ;;                                      (if tags (format ", :%s:" (string-join tags ":")) ""))
-  ;;                              results)))))
-  ;;                match
-  ;;                (list file))))))
-  ;;       (if results
-  ;;           (concat (if (> total max-results)
-  ;;                       (format "Found %d matches (showing first %d — use match= to narrow):\n" total max-results)
-  ;;                     (format "Found %d org headings:\n" total))
-  ;;                   (string-join (nreverse results) "\n"))
-  ;;         "No matching org headings found")))
-  ;;   (mcp-server-register-tool
-  ;;    (make-mcp-server-tool
-  ;;     :name "search_org_agenda"
-  ;;     :title "Search Org Agenda"
-  ;;     :description (concat "Search org-mode agenda files for headings. "
-  ;;                          "text_query does substring match on heading titles (empty = all). "
-  ;;                          "match is optional org match string for todo/tag/property filtering "
-  ;;                          "(e.g. \"+TODO=\\\"TODO\\\"\" for todos, \"+work\" for work tag). "
-  ;;                          "max_results caps output (default 8). "
-  ;;                          "Returns org file links with line numbers, todo state, and tags.")
-  ;;     :input-schema '((type . "object")
-  ;;                     (properties
-  ;;                      . ((text_query . ((type . "string")
-  ;;                                        (description . "Substring to match in heading titles. Empty = all headings.")))
-  ;;                         (match . ((type . "string")
-  ;;                                   (description . "Optional org match string (e.g. '+TODO=\"TODO\"', '+work'). Empty = no filter.")))
-  ;;                         (max_results . ((type . "integer")
-  ;;                                         (description . "Max headings to return. Default 8.")))))
-  ;;                     (required . ["text_query"]))
-  ;;     :function #'my/mcp-org-search-handler
-  ;;     :annotations '((readOnlyHint . t)
-  ;;                    (destructiveHint . :false)
-  ;;                    (idempotentHint . t)
-  ;;                    (openWorldHint . :false)))))
   (defun my/agent-shell-review ()
     "Review all current changes"
     (interactive)
@@ -2790,7 +2771,7 @@ current workspace."
              " Don't make any assumptions."
              " If you are unsure of anything ask me for clarification."
              " List all possible improvements indicating how large the change will be and how important it is.")))
-  
+
   (defun my/agent-shell-implement-plan ()
     "Implement the current plan"
     (interactive)
@@ -2902,10 +2883,10 @@ all other formats."
                           (cons :new new-text))
                     (when path (list (cons :file path)))))
         (apply orig-fn args))))
-  (use-package agent-shell-attention
-    :ensure nil
-    :vc (:url "https://github.com/ultronozm/agent-shell-attention.el")
-    :init (agent-shell-attention-mode 1))
+  ;; (use-package agent-shell-attention
+  ;;   :ensure nil
+  ;;   :vc (:url "https://github.com/ultronozm/agent-shell-attention.el")
+  ;;   :init (agent-shell-attention-mode 1))
   (use-package agent-shell-bookmark
     :after agent-shell
     :vc (:url "https://github.com/dcluna/agent-shell-bookmark.git"))
@@ -3133,3 +3114,38 @@ Example called like so
   (spacious-padding-subtle-mode-line '( :mode-line-active default
                                         :mode-line-inactive vertical-border))
   )
+(use-package excali
+  :vc (:url "https://github.com/yibie/excali-mode" :branch "v0.3.0")
+  :mode (("\\.excalidsl\\'" . excali-dsl-mode))
+  :bind (:map excali-mode-map
+              (("C-z" . excali-undo)
+               ("C-z" . excali-undo)))
+  :init
+  (defun my/excali-buffer-for (file)
+    "Return a live excali buffer showing FILE, or nil."
+    (seq-find (lambda (buf)
+                (when-let* ((scene (buffer-local-value 'excali--file buf)))
+                  (file-equal-p scene file)))
+              (seq-filter (lambda (buf) (local-variable-p 'excali--file buf))
+                          (buffer-list))))
+
+  (defun my/excali-open-reuse (open file)
+    "Switch to FILE's existing excali buffer instead of opening it again.
+New buffers get FILE's directory as `default-directory'."
+    (let ((file (expand-file-name file)))
+      (if-let* ((buf (my/excali-buffer-for file)))
+          (pop-to-buffer-same-window buf)
+        (let ((buf (funcall open file)))
+          (with-current-buffer buf
+            (setq default-directory (file-name-directory file)))
+          buf))))
+  (advice-add 'excali-open :around #'my/excali-open-reuse)
+
+  (defun my/excali-find-file (find filename &optional nowarn rawfile wildcards)
+    "Visit .excalidraw files in excali instead of as raw JSON."
+    (if (and (not rawfile) (not wildcards)
+             (string-match-p "\\.excalidraw\\'" filename)
+             (file-exists-p filename))
+        (save-window-excursion (excali-open filename))
+      (funcall find filename nowarn rawfile wildcards)))
+  (advice-add 'find-file-noselect :around #'my/excali-find-file))

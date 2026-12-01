@@ -11,59 +11,6 @@
   (alist-get (md5 msg) my/notifications nil nil 'equal))
 (defun store-last-note (replace-id msg)
   (setf (alist-get (md5 msg) my/notifications nil nil 'equal) replace-id))
-;; (use-package appt
-;;   :demand t
-;;   :unless *android*
-;;   :defer 20
-;;   :custom
-;;   ((appt-announce-method 'appt-persistant-message-announce)
-;;    (appt-message-warning-time 15)
-;;    (appt-display-duration 360)
-;;    (appt-disp-window-function #'my/appt-display)
-;;    (appt-delete-window-function #'ignore))
-;;   :init
-;;   (defun my/appt-display (min-to-app _new-time appt-msg)
-;;     (require 'notifications)
-;;     ;; Close the last iteration of this notification
-;;     (when-let ((repid (get-last-note appt-msg)))
-;;       (notifications-close-notification repid))
-;;     (let ((title  (pcase min-to-app
-;;                     ("0" "Appointment Is Starting")
-;;                     ("1" "Appointment in 1 Minute")
-;;                     (min (concat " Appointment in " min " Minutes"))))
-;;           (body appt-msg)
-;;           (urgency (if (< (string-to-number min-to-app) 3)
-;;                        'critical
-;;                      'normal)))
-;;       (store-last-note
-;;        (funcall (if  *android*
-;;                     ;; support for android notifications
-;;                     'android-notifications-notify
-;;                   'notifications-notify)
-;;                 :title title
-;;                 :body body
-;;                 :urgency urgency
-;;                 :actions '("Open" "Open this appointment")
-;;                 :on-action (lambda (_id _key) (org-agenda 'd)))
-;;        appt-msg)
-;;       ;; Notify me on my phone
-;;       (require 'plz)
-;;       (plz 'post "https://ntfy.sh/gavin-emacs-notifications"
-;;         :headers `(("Title"  . ,title)
-;;                    ("Priority" . ,(if (eql urgency 'critical)
-;;                                       "high"
-;;                                     "default"))
-;;                    ("Tags" . "calendar")
-;;                    ("Markdown" . "yes"))
-;;         :body body)))
-;;   (appt-activate +1)
-;;   (org-agenda-to-appt)
-;;   (defvar appt-update-org-timer
-;;     ;; wait till emacs is idle for 1 minute before processing org appointments
-;;     (run-with-idle-timer 60 t #'org-agenda-to-appt)
-;;     "Timer used to update appt to the current org events")
-;; (set-face-attribute 'appt-notification nil :foreground "#fff" :background "#333")
-;;   )
 
 ;;; ORG
 (use-package org
@@ -93,19 +40,6 @@
                       "|" "DELEGATED(D)" "CANCELLED(c)")))
   (setopt org-catch-invisible-edits 'show-and-error)
   :config
-  (defun my/org-draw-on-code ()
-    (interactive)
-    (save-excursion
-      (unless (region-active-p)
-        (org-mark-element))
-      (narrow-to-region (region-beginning) (region-end))
-      (org-latex-export-to-pdf nil nil t)
-      (start-process-shell-command "rnote"
-                                   nil
-                                   (concat "rnote"
-                                           " "
-                                           (org-export-output-file-name ".pdf" nil)))
-      (widen)))
   ;; Prevent editing text inside of folds cuz that is just silly
   (setq org-catch-invisible-edits 'error)
   (setopt org-use-speed-commands t)
@@ -113,7 +47,7 @@
   (with-eval-after-load 'calc
     (add-to-list 'calc-language-alist
                  '(org-mode . latex)))
-  (setq my/org-latex-scale 1.75)
+  (setq my/org-latex-scale 0.75)
   ;; Less blurry latex preview
   (setq org-preview-latex-default-process 'dvisvgm)
   ;; Better colors for latex preview with dvisvgm
@@ -358,11 +292,7 @@
   :vc (:url "https://git.sr.ht/~struanr/org-ics-import.el")
   :requires password-store
   :custom
-  (org-ics-import-calendars-alist `((,(password-store-get "seren-cal") . ,(concat org-directory "/seren-cal.org"))
-                                    (,(password-store-get "shared-cal") . ,(concat org-directory "/shared-cal.org"))
-                                    (,(password-store-get "gavin-cal") . ,(concat org-directory "/gavin-cal.org"))
-                                    (,(password-store-get "intervals.icu/ical") . ,(concat org-directory "/intervals-icu.org"))
-                                    (,(password-store-get "recycling-cal") . ,(concat org-directory "/recycling.org"))))
+  (org-ics-import-calendars-alist `((,(password-store-get "gcal") . ,(concat org-directory "/gcal.org"))))
   (org-ics-import-exclude-strings '("Cancelled"))
   (org-ics-import-exclude-passed-events t))
 
@@ -407,7 +337,7 @@
     (setq org-default-notes-file (concat org-directory "/refile.org"))
     (setq org-capture-places "Anywhere|Home|Work|School|FGPC")
     (setq org-capture-templates
-          `(("t" "Todo" entry (file (lambda () (concat org-directory "/refile.org")))
+          `(("t" "TODO" entry (file (lambda () (concat org-directory "/refile.org")))
              "* TODO %?\nDEADLINE: %T\n %i\n %a")
             ("j" "Journal Entry"
              entry (file+datetree (lambda () (concat org-directory "/journal.org")))

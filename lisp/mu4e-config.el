@@ -1,4 +1,4 @@
-;;; EMAIL
+;;; EMAIL  -*- lexical-binding: t; -*-
 ;; Force local mu build over system install
 ;; (let ((local-mu4e "/home/gavinok/code/other/mu/_build/mu4e")
 ;;       (local-mu   "/home/gavinok/code/other/mu/_build/mu/mu"))
@@ -156,8 +156,8 @@ There are COUNT hidden and UNREAD messages overall."
   (setq mu4e-search-sort-field :date)
   (setq mu4e-search-threads t)
   (setq mu4e-search-threads-reverse t)
-  (setq mu4e-headers-thread-first-child-prefix (default-value mu4e-headers-thread-first-child-prefix)
-        mu4e-headers-thread-last-child-prefix  (default-value mu4e-headers-thread-last-child-prefix))
+  (setq mu4e-headers-thread-first-child-prefix (default-value 'mu4e-headers-thread-first-child-prefix)
+        mu4e-headers-thread-last-child-prefix  (default-value 'mu4e-headers-thread-last-child-prefix))
   (setopt mu4e-headers-visible-flags '(new flagged))
   (setq mu4e-headers-fields '((:flags         .    6)
                               (:from-or-to    .   22)
