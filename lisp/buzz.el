@@ -87,6 +87,24 @@
   :type 'string
   :group 'buzz)
 
+(defcustom buzz-broadcast-policy 'all
+  "How to dispatch messages without @mentions in multi-agent channels.
+`all'     - send to all agents (current behavior).
+`primary' - send to first-invited agent only.
+`none'    - require explicit @mention."
+  :type '(choice (const :tag "All agents" all)
+                 (const :tag "Primary agent only" primary)
+                 (const :tag "Require @mention" none))
+  :group 'buzz)
+
+(defcustom buzz-max-dispatch-depth 2
+  "Maximum agent-to-agent dispatch chain depth.
+0 = human message triggers agents, 1 = agent response dispatches to
+mentioned agent, 2 = that agent can dispatch once more, then STOP.
+Human must re-engage to continue."
+  :type 'natnum
+  :group 'buzz)
+
 (defcustom buzz-worktree-directory
   (expand-file-name "buzz-worktrees"
                     (or (getenv "XDG_CACHE_HOME")
@@ -639,6 +657,10 @@ AUTHOR is the participant name, TEXT is the status message."
 (defvar-local buzz--agents nil
   "List of active `buzz-agent-session' in this channel.")
 
+(defvar-local buzz--dispatch-depth 0
+  "Current depth in the agent dispatch chain.
+Reset to 0 when a human sends a message.")
+
 (defvar-keymap buzz-mode-map
   :doc "Keymap for `buzz-mode'."
   "RET"     #'buzz-ret
@@ -785,6 +807,7 @@ that agent's shell buffer."
                            :timestamp (buzz-event-timestamp event)))
       ;; Dispatch to any agents in this channel
       (when buzz--agents
+        (setq buzz--dispatch-depth 0)
         (buzz--dispatch-to-agents buzz--channel-name text))
       (goto-char (point-max)))))
 
@@ -1111,7 +1134,9 @@ isolated git worktrees on that branch."
   (no-context-p nil :type boolean)
   (busy-p nil :type boolean)
   (worktree-path nil :type (or null string))
-  (owned-p t :type boolean))
+  (owned-p t :type boolean)
+  (last-seen-event-id 0 :type integer)
+  (current-parent-id nil :type (or null integer)))
 
 (defun buzz-agent-session-create (&rest args)
   "Create a `buzz-agent-session' with validation.
@@ -1191,18 +1216,25 @@ dispatches to those agents."
         (let* ((channel (buzz-agent-session-channel session))
                (author (buzz-participant-id
                         (buzz-agent-session-participant session)))
+               (parent-id (buzz-agent-session-current-parent-id session))
                (event (buzz-event-create
                        :channel channel :kind 'message
                        :author author :body text
+                       :parent-id parent-id
                        :timestamp (float-time)))
                (id (buzz-db-insert-event buzz--db event)))
+          ;; Clear parent-id after use
+          (setf (buzz-agent-session-current-parent-id session) nil)
+          ;; Track what this agent has seen
+          (setf (buzz-agent-session-last-seen-event-id session) id)
           (buzz--append-event (buzz-event-create
                                :id id :channel channel :kind 'message
                                :author author :body text
+                               :parent-id parent-id
                                :timestamp (buzz-event-timestamp event)))
           ;; Chain: if agent @mentions other agents, dispatch to them
           (when-let ((mentions (buzz--parse-mentions text)))
-            (buzz--dispatch-to-agents channel text author)))))))
+            (buzz--dispatch-to-agents channel text author id)))))))
 
 (defun buzz--agent-on-shell-cleanup (session buzz-buf)
   "Handle agent shell being killed for SESSION.
@@ -1340,58 +1372,160 @@ TEXT is the latest human message to respond to."
   (cl-check-type agent-name string)
   (let* ((recent (buzz-db-get-events buzz--db channel 10))
          (ch (buzz-db-get-channel buzz--db channel))
+         (participants (buzz-db-get-participants buzz--db channel))
          (proj-root (when ch (buzz-channel-project-root ch)))
          (branch (when ch (buzz-channel-branch ch)))
          (proj-name (when proj-root
                       (file-name-nondirectory (directory-file-name proj-root)))))
     (concat
-     (format "You are %s, participating in buzz channel #%s.\n"
-             agent-name channel)
-     (when (and proj-name branch)
-       (format "Project: %s  Branch: %s\n" proj-name branch))
-     "Your messages will appear under this name.\n"
-     "Use @name to direct a message to a specific participant.\n"
-     "Recent messages:\n"
+     (format "[You: %s | Channel: #%s | Participants: %s"
+             agent-name channel
+             (mapconcat (lambda (p)
+                          (format "%s(%s)"
+                                  (buzz-participant-display-name p)
+                                  (buzz-participant-kind p)))
+                        participants ", "))
+     (if (and proj-name branch)
+         (format " | Project: %s @ %s]\n" proj-name branch)
+       "]\n")
+     (format "Output appears as <%s>. Don't prefix with your name. Don't @mention unless you have a question. Be concise.\n"
+             agent-name)
+     "\n"
      (mapconcat (lambda (e)
                   (format "<%s> %s" (buzz-event-author e)
                           (or (buzz-event-body e) "")))
                 (seq-filter (lambda (e) (eq (buzz-event-kind e) 'message))
                             recent)
                 "\n")
-     "\n\nRespond to the latest message. Be concise.")))
+     "\n")))
 
-(defun buzz--dispatch-to-agents (channel text &optional from-author)
+(defun buzz--participant-list-string (channel)
+  "Return formatted participant list for CHANNEL."
+  (let ((participants (buzz-db-get-participants buzz--db channel)))
+    (mapconcat (lambda (p)
+                 (format "%s(%s)"
+                         (buzz-participant-display-name p)
+                         (buzz-participant-kind p)))
+               participants ", ")))
+
+(defun buzz--unseen-messages (channel session &optional limit)
+  "Return message events in CHANNEL unseen by SESSION.
+Excludes agent's own messages (already in its shell history).
+Returns at most LIMIT events (default 10)."
+  (let* ((after-id (buzz-agent-session-last-seen-event-id session))
+         (agent-id (buzz-participant-id
+                    (buzz-agent-session-participant session)))
+         (events (if (> after-id 0)
+                     (buzz-db-get-events-after buzz--db channel after-id)
+                   (buzz-db-get-events buzz--db channel (or limit 10)))))
+    (let ((msgs (seq-filter (lambda (e)
+                              (and (eq (buzz-event-kind e) 'message)
+                                   (not (string= (buzz-event-author e)
+                                                 agent-id))))
+                            events)))
+      (if (and limit (> (length msgs) limit))
+          (seq-take msgs limit)
+        msgs))))
+
+(defun buzz--lightweight-preamble (channel agent-name)
+  "Build lightweight one-line preamble for ongoing dispatch in CHANNEL.
+AGENT-NAME is the name of the receiving agent."
+  (format "[#%s | You: %s | Participants: %s]\n"
+          channel agent-name (buzz--participant-list-string channel)))
+
+(defun buzz--dispatch-with-preamble (channel agent-name from text session)
+  "Build dispatch prompt with lightweight preamble for SESSION.
+CHANNEL is the channel name, AGENT-NAME is the receiving agent,
+FROM is the sender, TEXT is the message body."
+  (let* ((unseen (buzz--unseen-messages channel session 10))
+         (preamble (buzz--lightweight-preamble channel agent-name))
+         (unseen-text (when unseen
+                        (concat
+                         (mapconcat (lambda (e)
+                                     (format "<%s> %s"
+                                             (buzz-event-author e)
+                                             (or (buzz-event-body e) "")))
+                                   unseen "\n")
+                         "\n---\n"))))
+    (concat preamble (or unseen-text "") (format "<%s> %s" from text))))
+
+(defun buzz--dispatch-to-agents (channel text &optional from-author parent-id)
   "Send TEXT from CHANNEL to active agents.
 If TEXT contains @mentions, only dispatch to mentioned agents.
 Otherwise dispatch to all agents in the channel.
-FROM-AUTHOR is the name of the message sender (for formatting)."
+FROM-AUTHOR is the name of the message sender (for formatting).
+PARENT-ID, when non-nil, links dispatched responses to a parent event."
   (cl-check-type channel string)
   (cl-check-type text string)
-  (let* ((mentions (buzz--parse-mentions text))
-         (from (or from-author buzz-user-name))
-         (targets (if mentions
-                      (cl-remove-if-not
-                       (lambda (s)
-                         (member (buzz-participant-id
-                                  (buzz-agent-session-participant s))
-                                 mentions))
-                       buzz--agents)
-                    buzz--agents)))
-    (dolist (session targets)
-      (when (and (string= (buzz-agent-session-channel session) channel)
-                 (buzz-agent-session-shell-buffer session)
-                 (buffer-live-p (buzz-agent-session-shell-buffer session)))
-        (let ((prompt (if (or (buzz-agent-session-prompted-p session)
-                              (buzz-agent-session-no-context-p session))
-                          (format "<%s> %s" from text)
-                        (buzz--agent-context-prompt
-                         channel text
-                         (buzz-participant-id
-                          (buzz-agent-session-participant session))))))
-          (setf (buzz-agent-session-prompted-p session) t)
-          (setf (buzz-agent-session-busy-p session) t)
-          (with-current-buffer (buzz-agent-session-shell-buffer session)
-            (shell-maker-submit :input prompt)))))
+  ;; Depth limit — prevent infinite agent-to-agent chains
+  (if (>= buzz--dispatch-depth buzz-max-dispatch-depth)
+      (buzz--insert-system-event
+       "system" "dispatch depth limit reached — send a message to continue")
+    (cl-incf buzz--dispatch-depth)
+    (let* ((mentions (buzz--parse-mentions text))
+           (from (or from-author buzz-user-name))
+           (targets (if mentions
+                        (cl-remove-if-not
+                         (lambda (s)
+                           (member (buzz-participant-id
+                                    (buzz-agent-session-participant s))
+                                   mentions))
+                         buzz--agents)
+                      (pcase buzz-broadcast-policy
+                        ('all buzz--agents)
+                        ('primary (last buzz--agents))
+                        ('none nil)))))
+      ;; Warn about unresolved mentions
+      (when mentions
+        (let ((unresolved (cl-set-difference
+                           mentions
+                           (mapcar (lambda (s)
+                                     (buzz-participant-id
+                                      (buzz-agent-session-participant s)))
+                                   buzz--agents)
+                           :test #'string=)))
+          (dolist (name unresolved)
+            (buzz--insert-system-event
+             "system" (format "@%s not found in channel agents" name)))))
+      (let ((dispatched 0))
+        (dolist (session targets)
+          (when (and (string= (buzz-agent-session-channel session) channel)
+                     (buzz-agent-session-shell-buffer session)
+                     (buffer-live-p (buzz-agent-session-shell-buffer session)))
+            (when parent-id
+              (setf (buzz-agent-session-current-parent-id session) parent-id))
+            (let* ((agent-name (buzz-participant-id
+                                (buzz-agent-session-participant session)))
+                   (prompt (cond
+                            ((buzz-agent-session-no-context-p session)
+                             (format "<%s> %s" from text))
+                            ((not (buzz-agent-session-prompted-p session))
+                             (buzz--agent-context-prompt channel text agent-name))
+                            (t
+                             (buzz--dispatch-with-preamble
+                              channel agent-name from text session)))))
+              (setf (buzz-agent-session-prompted-p session) t)
+              (setf (buzz-agent-session-busy-p session) t)
+              ;; Update last-seen to current max event ID
+              (let ((max-id (or (caar (sqlite-select
+                                       buzz--db
+                                       "SELECT MAX(id) FROM events WHERE channel = ?"
+                                       (list channel)))
+                                0)))
+                (setf (buzz-agent-session-last-seen-event-id session) max-id))
+              (cl-incf dispatched)
+              (with-current-buffer (buzz-agent-session-shell-buffer session)
+                (shell-maker-submit :input prompt)))))
+        ;; Warn if mentions matched sessions but none dispatched (dead buffer etc.)
+        (when (and mentions targets (zerop dispatched))
+          (buzz--insert-system-event
+           "system" (format "dispatch to %s failed (dead shell or channel mismatch)"
+                            (string-join
+                             (mapcar (lambda (s)
+                                       (buzz-participant-id
+                                        (buzz-agent-session-participant s)))
+                                     targets)
+                             ", "))))))
     (buzz--update-header-line)))
 
 (defun buzz--agent-default-name (config)
