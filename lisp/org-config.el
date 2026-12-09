@@ -285,7 +285,12 @@
 (let ((f "/usr/share/java/plantuml/plantuml.jar"))
   (if (file-exists-p f)
       (setq org-plantuml-jar-path f)))
-(use-package ob-typescript :ensure t :after ob)
+(use-package ob-typescript :ensure t :after ob
+  :config
+  (add-to-list 'org-src-lang-modes '("typescript" . typescript-ts))
+  ;; tsc 6 deprecates --outFile, which ob-typescript uses
+  (setq org-babel-default-header-args:typescript
+        '((:cmdline . "--noImplicitAny --ignoreDeprecations 6.0"))))
 ;; TODO: setup webdav setup for sharing my calendare with google as an ics file
 (use-package org-ics-import
   :ensure nil

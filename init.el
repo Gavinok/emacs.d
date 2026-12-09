@@ -65,7 +65,7 @@
 (package-initialize)
 
 (eval-when-compile (require 'use-package))
-(setq use-package-verbose t
+(setq use-package-verbose nil
       native-comp-async-report-warnings-errors nil)
 
 ;; Keep custom-set-variables and friends out of my init.el
@@ -160,6 +160,11 @@ If no binding is captured section of regex is found for a BINDING an error is si
     "Begin dragging the current file using drag and drop"
     (interactive)
     (dnd-begin-file-drag (buffer-file-name))))
+
+(use-package wallpaper
+  :ensure nil
+  :init
+  (setq wallpaper-command "setbg"))
 
 (use-package custom-functions
   :ensure nil :no-require t
@@ -503,13 +508,6 @@ Depends on the `gh' commandline tool"
               (t                        ; our shared fallback properties
                :default-family "PragmataPro Mono Liga")))
     (fontaine-set-preset 'regular))
-  ;; Load pragmatapro-lig.el
-  ;; (load (locate-user-emacs-file
-  ;;        "lisp/pragmatapro-prettify-symbols-v0.829.el"))
-  ;; (add-hook 'prog-mode-hook 'prettify-hook)
-  ;; (require 'pragmatapro-lig)
-  ;; Enable pragmatapro-lig-mode for specific modes
-  ;; (set-fontset-font "fontset-default" 'unicode "Symbola" nil 'prepend)
   ;; Use twitter emojis cuz I like them
   (set-fontset-font "fontset-default" 'emoji "Twemoji" nil 't))
 (use-package treesit
@@ -580,12 +578,11 @@ Depends on the `gh' commandline tool"
   :ensure nil
   :bind (("M-SPC" . cycle-spacing)))
 ;;; TERMINAL SETTINGS
+(xterm-mouse-mode t)
 (when my/is-terminal
-
   (progn (set-face-background 'default "undefinded")
          (add-to-list 'term-file-aliases
-                      '("st-256color" . "xterm-256color"))
-         (xterm-mouse-mode t)))
+                      '("st-256color" . "xterm-256color"))))
 
 ;;; Aligning Text
 (use-package align
@@ -841,35 +838,35 @@ If given, use INITIAL as the starting point of the query."
   (completion-preview-minimum-symbol-length 1))
 
 ;;;; Code Completion
-;; (use-package corfu
-;;   ;; :disabled
-;;   :ensure t
-;;   ;; Optional customization
-;;   :custom
-;;   (corfu-cycle t)                 ; Allows cycling through candidates
-;;   (corfu-auto t)                  ; Enable auto completion
-;;   (corfu-auto-prefix 10)
-;;   (corfu-auto-trigger ".")
-;;   (corfu-auto-delay 0.1)
-;;   (corfu-popupinfo-delay '(0.5 . 0.2))
-;;   (corfu-preview-current 'insert) ; insert previewed candidate
-;;   (corfu-preselect 'prompt)
-;;   (corfu-on-exact-match nil)      ; Don't auto expand tempel snippets
-;;   ;; Optionally use TAB for cycling, default is `corfu-complete'.
-;;   :bind (:map corfu-map
-;;               ("M-SPC"      . corfu-insert-separator)
-;;               ("TAB"        . corfu-next)
-;;               ([tab]        . corfu-next)
-;;               ("S-TAB"      . corfu-previous)
-;;               ([backtab]    . corfu-previous)
-;;               ("S-<return>" . corfu-insert)
-;;               ("RET"        . nil))
+(use-package corfu
+  :disabled
+  :ensure t
+  ;; Optional customization
+  :custom
+  (corfu-cycle t)                 ; Allows cycling through candidates
+  (corfu-auto t)                  ; Enable auto completion
+  (corfu-auto-prefix 10)
+  (corfu-auto-trigger ".")
+  (corfu-auto-delay 0.1)
+  (corfu-popupinfo-delay '(0.5 . 0.2))
+  (corfu-preview-current 'insert) ; insert previewed candidate
+  (corfu-preselect 'prompt)
+  (corfu-on-exact-match nil)      ; Don't auto expand tempel snippets
+  ;; Optionally use TAB for cycling, default is `corfu-complete'.
+  :bind (:map corfu-map
+              ("M-SPC"      . corfu-insert-separator)
+              ("TAB"        . corfu-next)
+              ([tab]        . corfu-next)
+              ("S-TAB"      . corfu-previous)
+              ([backtab]    . corfu-previous)
+              ("S-<return>" . corfu-insert)
+              ("RET"        . nil))
 
-;;   :init
-;;   (global-corfu-mode)
-;;   (corfu-history-mode)
-;;   (corfu-popupinfo-mode))
-                                        ; popup completion info
+  :init
+  (global-corfu-mode)
+  (corfu-history-mode)
+  (corfu-popupinfo-mode))
+
 
 (use-package cape
   :ensure t
@@ -1042,9 +1039,21 @@ If given, use INITIAL as the starting point of the query."
   :unless my/is-termux
   :defer 5
   :hook ((magit-pre-refresh . diff-hl-magit-pre-refresh)
-         (magit-pre-refresh . diff-hl-magit-post-refresh))
+         (magit-post-refresh . diff-hl-magit-post-refresh))
   :init (global-diff-hl-mode)
   :config (diff-hl-flydiff-mode))
+
+(use-package branch-review-blame
+  :load-path "lisp/branch-review/"
+  :commands (branch-review-blame-mode
+             global-branch-review-blame-mode
+             branch-review-set-base)
+  :bind (:map vc-prefix-map ("B" . branch-review-blame-mode)))
+
+(use-package branch-review-diff-hl
+  :load-path "lisp/branch-review/"
+  :after diff-hl
+  :config (branch-review-diff-hl-mode))
 
 ;;; EAT AND ESHELL
 (use-package eat
@@ -1148,63 +1157,12 @@ If given, use INITIAL as the starting point of the query."
             "package.clj" "package.json"
             "Project.toml" ".project"
             "Cargo.toml""mix.exs" "qlfile" ".git"))
-  ;; (defun agent-shell-project ()
-  ;;   "Open the ChatGPT file for the current project."
-  ;;   (interactive)
-  ;;   (let ((default-directory (or (project-root (project-current))
-  ;;                                default-directory)))
-  ;;     (find-file "Chat.org")
-  ;;     (require 'gptel)
-  ;;     (unless gptel-mode (gptel-mode 1))))
   (defun agent-shell-project ()
     "Open the ChatGPT file for the current project."
     (interactive)
     (let ((default-directory (or (project-root (project-current))
                                  default-directory)))
-      (call-interactively 'agent-shell)))
-  ;; Override project.el backends for specific directories
-  ;;   (defvar my/overrided-project '("~/test/"))
-
-  ;;   (defun my/known-project (dir)
-  ;;     "Return if the given directory DIR is a known project root."
-  ;;     (when (sequencep project--list)
-  ;;       (cl-find (expand-file-name dir)
-  ;;                (mapcar #'expand-file-name
-  ;;                        (mapcar #'car project--list))
-  ;;                :test #'equal)))
-
-  ;;   ;; TODO don't run project-current multiple times
-  ;;   (defun project-override (dir)
-  ;;     "If the directory DIR is a known project root simply use that
-  ;; If not try the alternative backends and if one is black listed prompt
-  ;; the user to enter an alternative manually."
-  ;;     (or (list 'overrided nil (my/known-project dir))
-  ;;         (let ((project-find-functions (remove 'project-override project-find-functions)))
-  ;;           (when (cl-find (expand-file-name
-  ;;                           (project-root (project-current nil dir)))
-  ;;                          (mapcar #'expand-file-name
-  ;;                                  eglot-single-file-project-blacklist)
-  ;;                          :test #'equal)
-  ;;             (condition-case ex
-  ;;                 (let ((root (read-directory-name "Select Project Root " dir)))
-  ;;                   (project--remember-dir root)
-  ;;                   (list 'overrided nil root))
-  ;;               (error
-  ;;                nil))))))
-
-  ;;   (add-to-list 'project-find-functions 'project-override)
-
-  ;;   (cl-defmethod project-root ((project (head overrided)))
-  ;;     (nth 2 project))
-  )
-
-;; TODO give this and https://github.com/mohkale/compile-multi a try
-(use-package projection
-  :disabled
-  :ensure t
-  :after project
-  :bind-keymap
-  ("C-x P" . projection-map))
+      (call-interactively 'agent-shell))))
 
 ;;; COMPILATION
 (use-package compile
@@ -1275,7 +1233,8 @@ If given, use INITIAL as the starting point of the query."
              ("Windows" (and (mode . exwm-mode)
                              (not (name . "qutebrowser"))))
              ("Shells" (or (mode . shell-mode)
-                           (mode . eat-mode)))
+                           (mode . eat-mode)
+                           (mode . shell-command-mode)))
              ("emacs-config" (or (filename . ".emacs.d")
                                  (filename . "emacs-config")))
 
@@ -1511,7 +1470,8 @@ If given, use INITIAL as the starting point of the query."
   (apheleia-global-mode +1)
   ;; Setup auto formatting for purescript
   (add-to-list 'apheleia-formatters '(purs-tidy "purs-tidy" "format"))
-  (setf (alist-get 'purescript-mode apheleia-mode-alist) '(purs-tidy))
+  (add-to-list 'apheleia-formatters '(iris "iris" "format"))
+  (setf (alist-get 'purescript-mode apheleia-mode-alist) '(iris))
   ;; Setup auto formatting for haskell
   (add-to-list 'apheleia-formatters '(fourmolu "fourmolu"))
   (setf (alist-get 'haskell-mode apheleia-mode-alist) '(fourmolu)))
@@ -1627,14 +1587,13 @@ If given, use INITIAL as the starting point of the query."
 
     ;; lets you use C-c C-l
     :ensure t
-    :hook ((haskell-mode . interactive-haskell-mode)
+    :hook ((haskell-mode . haskell-indentation-mode)
+           (haskell-mode . interactive-haskell-mode)
            (haskell-mode . turn-on-haskell-doc-mode)
-           (haskell-mode . haskell-indent-mode)
            (haskell-mode . haskell-setup-outline-mode))
-    :bind (
-           :map haskell-mode-map
-           ("M-n" . haskell-goto-next-error)
-           ("M-p" . haskell-goto-prev-error))
+    :bind (:map haskell-mode-map
+                ("M-n" . haskell-goto-next-error)
+                ("M-p" . haskell-goto-prev-error))
     :config
     (defun haskell-setup-outline-mode ()
       (make-local-variable 'outline-regexp)
@@ -1642,7 +1601,7 @@ If given, use INITIAL as the starting point of the query."
     )
 
   (use-package purescript-mode :ensure t :mode "\\.purs\\'"
-    :hook ((purescript-mode . purescript-indent-mode)
+    :hook ((purescript-mode . purescript-indentation-mode)
            (purescript-mode . turn-on-purescript-unicode-input-method)
            (purescript-mode . purescript-setup-flymake-backend))
     :config
@@ -1661,12 +1620,12 @@ If given, use INITIAL as the starting point of the query."
         (add-to-list 'eglot-server-programs
                      `(purescript-mode . ,(eglot-alternatives
                                            ;; https://github.com/joaotavora/rassumfrassum
-                                           '(("rass" "--"
+                                           '(("rass" "hover" "--"
+                                              "tailwindcss-language-server" "--stdio"
+                                              "--"
                                               "iris" "lsp" "--stdio"
                                               "--"
-                                              "npx" "purelint-lsp"
-                                              "--"
-                                              "tailwindcss-language-server" "--stdio")
+                                              "npx" "purelint-lsp")
                                              ("iris" "lsp" "--stdio")
                                              ("purescript-language-server" "--stdio"))))))
       (defun run-purescript ()
@@ -1805,8 +1764,33 @@ project's own spago (the system one is too old)."
 (use-package typescript-ts-mode
   :mode ("\\.ts\\'" . typescript-ts-mode)
   :hook (tsx-ts-mode . eglot-ensure)
+  :custom
+  (typescript-ts-mode-indent-offset 4)
   :config
   ;; Inlay add typehints for typescript
+  (with-eval-after-load 'eglot
+    (add-to-list 'eglot-server-programs
+                 `(((js-mode :language-id "javascript")
+                    (js-ts-mode :language-id "javascript")
+                    (tsx-ts-mode :language-id "typescriptreact")
+                    (typescript-ts-mode :language-id "typescript")
+                    (typescript-mode :language-id "typescript"))
+                   . ,(eglot-alternatives
+                       '(("rass" "tslint"
+                          "--"
+                          "tailwindcss-language-server" "--stdio"
+                          ;; :initializationOptions
+                          ;; (:preferences
+                          ;;  (:includeInlayParameterNameHints "all"
+                          ;;                                   :includeInlayParameterNameHintsWhenArgumentMatchesName t
+                          ;;                                   :includeInlayFunctionParameterTypeHints t
+                          ;;                                   :includeInlayVariableTypeHints t
+                          ;;                                   :includeInlayVariableTypeHintsWhenTypeMatchesName t
+                          ;;                                   :includeInlayPropertyDeclarationTypeHints t
+                          ;;                                   :includeInlayFunctionLikeReturnTypeHints t
+                          ;;                                   :includeInlayEnumMemberValueHints t))
+                          )
+                         ("typescript-language-server" "--stdio"))))))
   (with-eval-after-load 'eglot
     (add-to-list  'eglot-server-programs '(((js-mode :language-id "javascript")
                                             (js-ts-mode :language-id "javascript")
@@ -1830,16 +1814,11 @@ project's own spago (the system one is too old)."
     ;;     					       :includeInlayFunctionLikeReturnTypeHints t
     ;;     					       :includeInlayEnumMemberValueHints t)))))
     ))
-(use-package tsx-ts-mode
-  :mode "\\.tsx\\'"
-  :hook (tsx-ts-mode . eglot-ensure))
+(use-package tsx-ts-mode :mode "\\.tsx\\'")
 (use-package dumb-jump
   :ensure t
   :after web-mode)
 
-(use-package typescript-ts-mode
-  :ensure nil
-  :custom (typescript-ts-mode-indent-offset 4))
 (use-package web-mode
   :ensure t
   :mode (("\\.html\\'" . HTML-mode))
@@ -1930,43 +1909,13 @@ project's own spago (the system one is too old)."
                   'no-indent)))))
   )
 
-;; (use-package emmet-mode
-;;   :ensure t
-;;   :hook ((js-jsx-mode typescript-mode tsx-ts-mode) emmet-jsx-major-modes)
-;;   :bind
-;;   ("c-j" . emmet-expand-line)
-;;   (:map emmet-mode-keymap
-;;         ("tab" . emmet-next-edit-point)
-;;         ("<backtab>" . emmet-prev-edit-point))
-;;   :config
-;;   (defun my/emmet-expand-capf ()
-;;     (let ((bounds (bounds-of-thing-at-point 'symbol))
-;;           (tap (thing-at-point 'symbol)))
-;;       (list (car bounds) (cdr bounds)
-;;             ;; just return the symbol at point to so completion will be possible
-;;             ;; todo determine if there is a less hacky option
-;;             (lambda (string pred action) (list (thing-at-point 'symbol)))
-;;             ;; annotate with what emmet expands to
-;;             ;; todo find a way for this to show since right now
-;;             ;; corfu doesn't display this on a single completion
-;;             :annotation-function (lambda (str) (emmet-transform str))
-;;             ;; don't try to complete with emmet if there is no possible
-;;             ;; expansion
-;;             :predicate (not (string= (emmet-transform tap)
-;;                                      tap))
-;;             ;; expand emmet template on match
-;;             :exit-function (lambda (str status)
-;;                              (when (eql status 'finished)
-;; 			       (emmet-expand-line nil)))
-;;             ;; allow for other completions to follow
-;;             :exlcusive 'no)))
-
-;;   (defun emmet-setup-capf ()
-;;     (setq-local completion-at-point-functions
-;;                 (add-to-list 'completion-at-point-functions
-;;                              'my/emmet-expand-capf
-;;                              t)))
-;;   (add-hook 'emmet-mode-hook 'emmet-setup-capf))
+(use-package emmet-mode
+  :ensure t
+  :bind
+  ("C-j" . emmet-expand-line)
+  (:map emmet-mode-keymap
+        ("tab" . emmet-next-edit-point)
+        ("<backtab>" . emmet-prev-edit-point)))
 
 ;;;; Lisp
 (use-package sly
@@ -2125,17 +2074,6 @@ Used to see multiline flymake errors"
            (text (flymake-diagnostic-text (plist-get id :diagnostic))))
       (message text)))
   (remove-hook 'flymake-diagnostic-functions #'flymake-proc-legacy-flymake))
-
-;; (use-package flyover
-;;   :ensure t
-;;   :config
-;;   (setq flyover-levels '(error))
-;;   (setq flyover-info-icon "ℹ")
-;;   (setq flyover-warning-icon "⚠")
-;;   (setq flyover-error-icon "✘")
-;;   (setq flyover-background-lightness 90)
-;;   (setq flyover-text-tint 'darker)
-;;   )
 
 ;; Use flycheck backends with flymake
 (use-package flymake-flycheck
@@ -2454,8 +2392,7 @@ Used to see multiline flymake errors"
 		  :haskell(
 			   :maxCompletions 40
 			   :checkProject t
-			   :formattingProvider "none"
-                           :plugin (:hlint (:diagnosticsOn t :codeActionsOn t)))))
+			   :formattingProvider "none")))
   :config
   (setopt eglot-confirm-server-edits '((eglot-rename . nil)
 				       (t . maybe-summary)))
@@ -2533,14 +2470,8 @@ current workspace."
   :after eglot
   :bind ("M-s s" . consult-eglot-symbols))
 
-(use-package lsp-mode
-  :no-require t
-  :init
-  (setq lsp-headerline-breadcrumb-enable nil)
-  (setq lsp-diagnostics-provider :flymake)
-  (setq lsp-completion-provider :none))
 (use-package eglot-booster
-  :after (:any eglot lsp-mode)
+  :after (:any eglot)
   :when (executable-find "cargo")
   :init
   (unless (package-installed-p 'eglot-booster)
@@ -3101,10 +3032,6 @@ Example called like so
 
 ;; (load (locate-user-emacs-file
 ;;        "lisp/exwm-config.el"))
-(use-package desktop
-  :ensure nil
-  :config
-  (desktop-save-mode 1))
 
 (use-package spacious-padding
   :ensure t
@@ -3118,8 +3045,7 @@ Example called like so
   :vc (:url "https://github.com/yibie/excali-mode" :branch "v0.3.0")
   :mode (("\\.excalidsl\\'" . excali-dsl-mode))
   :bind (:map excali-mode-map
-              (("C-z" . excali-undo)
-               ("C-z" . excali-undo)))
+              (("C-z" . excali-undo)))
   :init
   (defun my/excali-buffer-for (file)
     "Return a live excali buffer showing FILE, or nil."

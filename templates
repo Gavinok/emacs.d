@@ -285,16 +285,38 @@ sh-base-mode
 
 haskell-mode
 
-(main "main :: IO ()"n
-      "main = do print " (p "hello world") q)
+(main "main :: IO ()" n
+      "main = do" n> "print " (p "\"hello world\"") q)
+(prag "{-# " (p "PRAGMA") " #-}")
+(lang "{-# LANGUAGE " (p "LambdaCase") " #-}")
+(olRecDot "{-# LANGUAGE " (p "OverloadedRecordDot") " #-}")
+(olstr "{-# LANGUAGE " (p "OverloadedStrings") " #-}")
+(impq "import qualified " (p "Data.Map") " as " (p "Map") q)
+(prn "print " q)
+(rec "data " (p "T" name) " = " (s name) n> "{ " (p "field") " :: " (p "Int") n> "} deriving (Show, Eq)")
+(instance "instance " (p "Show") " " (p "DataType") " where" n> q)
 
+purescript-mode
+
+(derive "derive instance " (p "eqT") " :: " (p "Eq") " " (p "T") q)
+(instance "instance " (p "showT") " :: " (p "Show") " " (p "T") " where" n> q)
+(newtype "newtype " (p "T" name) " = " (s name) " " (p "Int") q)
+(impq "import " (p "Data.Map") " as " (p "Map") q)
+(rec "type " (p "T") " =" n> "{ " (p "field") " :: " (p "Int") n> "}")
 
 haskell-mode purescript-mode
-(case "case " (r "var") " of" n>
-      (p "cond") " -> " q)
-(module "module " (p "Module") " where")
-(instance "instance " (p "(Show a) => ") (p "Ord") " " (p "DataType") "where")
+
+(cmt "{-" n> q n "-}" >)
+(case "case " (p "x") " of" n>
+      (p "Just y") " -> " q)
+(module "module " (p "Module") " where" n q)
 (error "(error \"TODO\")" q)
+(datatype "data " (p "Type") " = " q)
+(cls "class " (p "Name") " where" n> q)
+(imp "import " (p "Prelude") q)
+(where "where" n> q)
+(guard "| " (p "cond") " = " (p "expr") n> "| otherwise = " q)
+(implst "import " (p "Module") " (" q ")")
 
 html-mode web-mode HTML-mode
 
