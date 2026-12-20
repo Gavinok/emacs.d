@@ -1909,37 +1909,48 @@ project's own spago (the system one is too old)."
   :ensure t
   :commands (sly sly-connect)
   :init
-  (setq sly--use-container-slynk t)
-  (define-advice sly-slynk-path (:around (orig) docker-slynk-override)
-    (if sly--use-container-slynk "/slynk/" (funcall orig)))
-  (define-advice sly (:around (orig &optional command coding-system) docker-slynk-path)
-    (let ((sly--use-container-slynk (eq (or command sly-default-lisp) 'qlot-docker)))
-      (funcall orig command coding-system)))
   (setq sly-symbol-completion-mode nil
         sly-default-lisp 'roswell
-        ros-config (locate-user-emacs-file
-                    "ros-conf.lisp")
+        ros-config (expand-file-name (locate-user-emacs-file
+                                      "ros-conf.lisp"))
         sly-lisp-implementations
         `((sbcl ("sbcl") :coding-system utf-8-unix)
+          (egcl ("mise" "exec" "--" "egcl") :coding-system utf-8-unix)
           (abcl ("abcl") :coding-system utf-8-unix)
-          (ecl ("ecl") :coding-system utf-8-unix)
+          (ecl ("ros" "-Q" "-L" "ecl" "-l" ,ros-config "run"))
           (roswell ("ros" "-Q" "-l" ,ros-config "run"))
-          (qlot ("qlot" "exec" "ros" "-l" ,ros-config "run" "-S" ".")
-                :coding-system utf-8-unix)
-          ;; (qlot-docker ("docker" "run" "-i" "--network" "host"
-          ;;               "-v" "./:/app/"
-          ;;               "-v" "/tmp/:/tmp/"
-          ;;               "-v" ,(concat (sly-slynk-path) ":/slynk/")
-          ;;               "fukamachi/qlot:latest" "exec" "ros" "run" "-S" ".")
-          ;;              :coding-system utf-8-unix)
-          ))
+          (qlot ("qlot" "exec" "ros" ;; "-l" ,ros-config
+                 "run" "-S" ".")
+                :coding-system utf-8-unix)))
 
   (defun qlot-install (&optional dir)
     "Run qlot install in the current directory under docker"
     (interactive)
     (let ((default-directory (or dir
                                  default-directory)))
-      (async-shell-command "docker run -it -v ./:/app/ fukamachi/qlot:latest install && chmod -R 777 /app/.qlot"))))
+      (async-shell-command "docker run -it -v ./:/app/ fukamachi/qlot:latest install && chmod -R 777 /app/.qlot")))
+  (use-package typed-completion
+    :load-path "lisp/cl"      ; both files live at ~/.emacs.d/
+    :after sly
+    :config
+    (typed-completion-sly-setup)
+
+    (defvar my/typed-completion-lisp-file
+      (locate-user-emacs-file "lisp/cl/typed-completion.lisp"))
+
+    (defun my/typed-completion-inject ()
+      "Load typed-completion.lisp into the freshly connected Lisp (SBCL only)."
+      (when (equal (sly-lisp-implementation-type) "SBCL")
+        (sly-eval-async
+            `(cl:unless (cl:find-package "TYPED-COMPLETION")
+                        (cl:load ,(expand-file-name my/typed-completion-lisp-file))
+                        t)
+          (lambda (_) (message "typed-completion loaded into %s"
+                               (sly-connection-name))))))
+
+    (add-hook 'sly-connected-hook #'my/typed-completion-inject)))
+;; (use-package inf-lisp
+;;   :custom (inferior-lisp-program (concat "mise exec -- miser -l "  ros-config " -i")))
 
 ;;;; Setup Folding For Programming
 (use-package puni
