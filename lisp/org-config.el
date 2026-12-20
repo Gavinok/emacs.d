@@ -291,6 +291,15 @@
   ;; tsc 6 deprecates --outFile, which ob-typescript uses
   (setq org-babel-default-header-args:typescript
         '((:cmdline . "--noImplicitAny --ignoreDeprecations 6.0"))))
+
+(use-package ob-purescript
+  :after ob
+  :vc (:url "https://github.com/Gavinok/ob-purescript")
+  :config
+  (org-babel-do-load-languages
+   'org-babel-load-languages
+   '((purescript . t))))
+
 ;; TODO: setup webdav setup for sharing my calendare with google as an ics file
 (use-package org-ics-import
   :ensure nil
