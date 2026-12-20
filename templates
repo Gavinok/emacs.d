@@ -73,7 +73,7 @@ latex-mode org-mode
 (itemize "\\begin{itemize}\n\\item " r> n> "\\end{itemize}")
 
 
-lisp-mode sly-mrepl emacs-lisp-mode
+lisp-mode sly-mrepl-mode emacs-lisp-mode
 
 (lambda "(lambda (" p ")" n> r> q")")
 (var "(defvar " p "\n  \"" p"\")")
@@ -86,6 +86,7 @@ lisp-mode sly-mrepl emacs-lisp-mode
       "(t"                   (p "default")"))" q ")")
 (dolist "(dolist (" (p "needle") " " (p "hay-stack") " " (p "optional-returned-variable")")"n>
         (r "(message needle)")")")
+(ignore "(declare (ignore "(p "_")"))")q
 
 emacs-lisp-mode
 (advice "(defun " (p "adv" name) " (&rest app)" n> p n> "(apply app))" n>

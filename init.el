@@ -3,7 +3,6 @@
 ;;; Code:
 ;; useful for quickly debugging Emacs
 ;; (setq debug-on-error t)
-(setenv "LSP_USE_PLISTS" "true")
 ;;; Startup
 (add-hook 'emacs-startup-hook
           (lambda ()
@@ -867,7 +866,6 @@ If given, use INITIAL as the starting point of the query."
   (corfu-history-mode)
   (corfu-popupinfo-mode))
 
-
 (use-package cape
   :ensure t
   :defer 10
@@ -932,22 +930,22 @@ If given, use INITIAL as the starting point of the query."
   (eglot-tempel-mode t))
 
 ;;; Themeing
-;; (use-package spaceway-theme
-;;   :ensure nil
-;;   :load-path "lisp/spaceway/"
-;;   :config
-;;   (global-hl-line-mode t)
-;;   (set-frame-parameter nil 'cursor-color "#dc322f")
-;;   (add-to-list 'default-frame-alist '(cursor-color . "#dc322f"))
+(use-package spaceway-theme
+  :ensure nil
+  :load-path "lisp/spaceway/"
+  :config
+  (global-hl-line-mode t)
+  (set-frame-parameter nil 'cursor-color "#dc322f")
+  (add-to-list 'default-frame-alist '(cursor-color . "#dc322f"))
 
-;;   (when my/my-system
-;;     (set-frame-parameter nil 'alpha-background 100)
-;;     (add-to-list 'default-frame-alist '(alpha-background . 100)))
+  (when my/my-system
+    (set-frame-parameter nil 'alpha-background 100)
+    (add-to-list 'default-frame-alist '(alpha-background . 100)))
 
-;;   (load-theme 'spaceway t)
-;;   (setenv "SCHEME" "dark"))
+  (load-theme 'spaceway t)
+  (setenv "SCHEME" "dark"))
 
-(load-theme 'modus-operandi-tinted)
+;; (load-theme 'modus-operandi-tinted)
 ;; (set-face-foreground 'mu4e-thread-fold-face "black")
 
 
@@ -976,17 +974,6 @@ If given, use INITIAL as the starting point of the query."
        "lisp/org-config.el"))
 
 ;;; Email
-;; (let ((f (let ((local "/home/gavinok/code/other/mu/_build/mu4e"))
-;;            (if (file-directory-p local) local
-;;              "/usr/share/emacs/site-lisp/mu4e/"))))
-;;   (add-to-list 'load-path f)
-;;   (setq mu4e-mu-binary
-;;         (let ((local "/home/gavinok/code/other/mu/_build/mu/mu"))
-;;           (if (file-executable-p local) local
-;;             "/usr/bin/mu")))
-;;   (when (file-exists-p f)
-;;     (load (locate-user-emacs-file
-;;            "lisp/mu4e-config.el"))))
 (load (locate-user-emacs-file
        "lisp/mu4e-config.el"))
 ;;; Git
@@ -1017,11 +1004,6 @@ If given, use INITIAL as the starting point of the query."
 (use-package git-link
   :ensure t
   :bind (("C-c g l" . git-link)))
-(use-package magit-todos
-  :ensure t
-  :after (magit)
-  :config
-  (magit-todos-mode 1))
 ;; Lets me store links to a particular git revision
 ;; (use-package ol-git-link :after ol)
 
@@ -1222,7 +1204,7 @@ If given, use INITIAL as the starting point of the query."
 
   ;; Modify the default ibuffer-formats
   (setopt ibuffer-formats
-          '((mark modified read-only " "
+          '((mark modified read-only agent-status " "
                   (name 40 40 :left :elide)
                   " "
                   (mode 16 16 :left :elide)
@@ -1252,7 +1234,14 @@ If given, use INITIAL as the starting point of the query."
                         (filename . "OrgMode"))))))
   (add-hook 'ibuffer-mode-hook
             (lambda ()
-              (ibuffer-switch-to-saved-filter-groups "home"))))
+              (ibuffer-switch-to-saved-filter-groups "home")))
+  :config
+  (require 'ibuf-macs)
+  (define-ibuffer-column agent-status (:name "A")
+    (pcase (bound-and-true-p my/agent-shell-status)
+      ('permission (propertize "!" 'face 'error))
+      ('unread (propertize "●" 'face 'warning))
+      (_ " "))))
 
 ;;; ISEARCH
 (use-package isearch
@@ -1530,8 +1519,7 @@ If given, use INITIAL as the starting point of the query."
                  (getenv "PATH"))))
     (with-eval-after-load 'eglot
       (add-to-list 'eglot-server-programs
-                   `((java-ts-mode java-mode)
-                     . ("/home/gavinok/java-language-server/dist/lang_server_linux.sh"))))
+                   `((java-mode java-ts-mode) . ("mise" "x" "--" "jdtls"))))
     ;; (use-package eglot-java
     ;;   :ensure t
     ;;   :after (:and java eglot))
@@ -1597,8 +1585,7 @@ If given, use INITIAL as the starting point of the query."
     :config
     (defun haskell-setup-outline-mode ()
       (make-local-variable 'outline-regexp)
-      (setq outline-regexp "\\`\\|\\s-+\\S-"))
-    )
+      (setq outline-regexp "\\`\\|\\s-+\\S-")))
 
   (use-package purescript-mode :ensure t :mode "\\.purs\\'"
     :hook ((purescript-mode . purescript-indentation-mode)
@@ -1885,7 +1872,6 @@ project's own spago (the system one is too old)."
   :init
   ;; Don't prompt for a reference
   (setq xref-prompt-for-identifier nil)
-  (global-prettify-symbols-mode +1)
 
   ;; Smart Indentation
   (defun infer-indentation-style ()
@@ -1907,7 +1893,8 @@ project's own spago (the system one is too old)."
                              ;; Don't leave that whitespace behind
                              (fixup-whitespace)))
                   'no-indent)))))
-  )
+  :config
+  (global-prettify-symbols-mode +1))
 
 (use-package emmet-mode
   :ensure t
@@ -2638,12 +2625,12 @@ current workspace."
           agent-shell-file-completion-enabled t
           agent-shell-session-strategy 'prompt
           agent-shell-prefer-session-resume t)
-  (setopt agent-shell-goose-environment (agent-shell-make-environment-variables
-                                         "OPENAI_MODEL" "deepseek/deepseek-v4-pro"
-                                         "OPENAI_BASE_URL" "https://openrouter.ai/api/v1"
-                                         "OPENAI_API_KEY" (password-store-get "openrouter")))
-  (setopt agent-shell-goose-authentication
-          (agent-shell-make-goose-authentication :openai-api-key (nth 0 (process-lines "pass" "show" "openrouter"))))
+  (setopt agent-shell-kimi-environment (agent-shell-make-environment-variables
+                                        "KIMI_MODEL_NAME" "moonshotai/kimi-k3"
+                                        "KIMI_MODEL_BASE_URL""https://openrouter.ai/api/v1"
+                                        "KIMI_MODEL_PROVIDER_TYPE""openai"
+                                        "KIMI_MODEL_MAX_CONTEXT_SIZE" "262144"
+                                        "KIMI_MODEL_API_KEY" (password-store-get "openrouter")))
 
   (setopt agent-shell-mcp-servers ;; nil
           (list
@@ -2672,65 +2659,8 @@ current workspace."
              `((name . "context-mode")
                (command . "context-mode")
                (args . ())
-               (env . ())))
-           ))
-  (defun my/agent-shell-review ()
-    "Review all current changes"
-    (interactive)
-    (agent-shell-insert
-     :submit t
-     :text
-     (concat "Review the current changes as a Senior Engineer with a focus on security performance and long term support and specialization in "
-             (completing-read "Senior Engineer's Specialization: " '("React Native, "
-                                                                     "Hyperledger Aries, "
-                                                                     "Typescript "
-                                                                     "Python "
-                                                                     "Common Lisp "
-                                                                     "Emacs Lisp "
-                                                                     "Haskell "
-                                                                     "Purescript "
-                                                                     "Vue "
-                                                                     "Javascript "
-                                                                     "Java "
-                                                                     "Security and Reliability "
-                                                                     "Horizontal Scalability "
-                                                                     "Performance "
-                                                                     "Functional Programming"))
-             ".\n"
-             " Ensure that we conform to high level software standards such as minimizing mutating state and ensure pure functions are used as much as possible.\n"
-             " Ensure that our changes match the same format and coding style of the rest of the project."
-             " Don't make any assumptions."
-             " If you are unsure of anything ask me for clarification."
-             " List all possible improvements indicating how large the change will be and how important it is.")))
+               (env . ())))))
 
-  (defun my/agent-shell-implement-plan ()
-    "Implement the current plan"
-    (interactive)
-    (agent-shell-insert
-     :submit t
-     :text
-     (concat "Implement the current plan as a Senior Engineer with a focus on security performance and long term support and specialization in "
-             (completing-read "Senior Engineer's Specialization: " '("React Native, "
-                                                                     "Hyperledger Aries, "
-                                                                     "Typescript "
-                                                                     "Python "
-                                                                     "Common Lisp "
-                                                                     "Emacs Lisp "
-                                                                     "Haskell "
-                                                                     "Purescript "
-                                                                     "Vue "
-                                                                     "Javascript "
-                                                                     "Java "
-                                                                     "Security and Reliability "
-                                                                     "Horizontal Scalability "
-                                                                     "Performance "
-                                                                     "Functional Programming"))
-             "."
-             " Ensure that we conform to high level software standards such as minimizing mutating state and ensure pure functions are used as much as possible."
-             " Ensure that our changes match the same format and coding style of the rest of the project."
-             " Ensure all edgecases are handled e.g. are exceptions possible? If so how are they handled? Does this conform with the rest of the project?"
-             " Don't make any assumptions."
-             " If you are unsure of anything ask me for clarification.")))
   (defun my/agent-shell-clear-context ()
     (interactive)
     (agent-shell-restart))
@@ -2741,23 +2671,6 @@ current workspace."
                    (filepath (expand-file-name filename dir)))
               (make-directory dir t)
               filepath)))
-  (with-eval-after-load 'magit
-    (defun my/agent-shell-magit-review-changes ()
-      "Generate conventional message and commit stage changes in magit."
-      (interactive)
-      (if (magit-staged-files)
-          (agent-shell-insert
-           :submit t
-           :text "Commit changes with conventional message")
-        (user-error "No staged changes")))
-    (defun my/agent-shell-review-magit-commit ()
-      "Send the commit from magit to agent-shell for reviews."
-      (interactive)
-      (if-let ((commit (magit-commit-p (magit-thing-at-point 'git-revision t))))
-          (agent-shell-insert
-           :submit t
-           :text (format "Review commit: %s" commit))
-        (user-error "No magit commit at point"))))
   (define-advice agent-shell-project-buffers (:around (orig-fn &rest _args) find-ancestor)
     "Find a shell buffer in an ancestor directory of the current project root.
 Walks up from the current project root toward $HOME, returning the first
@@ -2797,27 +2710,44 @@ shell buffer whose CWD matches an ancestor directory."
                                   "\n    ```")))
             (replace-regexp-in-string "\n\n\n╰─" (concat raw-text "\n\n\n╰─") result t t))
         result)))
-  (define-advice agent-shell--make-diff-info (:around (orig-fn &rest args) make-diff-info-goose)
-    "Handle Goose-style before/after rawInput in diff info construction.
-
-Goose sends edits as `before'/`after' text fields in rawInput rather than
-the standard ACP `content' diff format.  When detected, maps them directly
-to :old/:new/:file without further parsing.  Falls through to ORIG-FN for
-all other formats."
-    (let* ((acp-tool-call (plist-get args :acp-tool-call))
-           (raw-input (map-elt acp-tool-call 'rawInput)))
-      (if (and raw-input (map-elt raw-input 'after))
-          (let ((old-text (or (map-elt raw-input 'before) ""))
-                (new-text (map-elt raw-input 'after))
-                (path (map-elt raw-input 'path)))
-            (append (list (cons :old old-text)
-                          (cons :new new-text))
-                    (when path (list (cons :file path)))))
-        (apply orig-fn args))))
-  ;; (use-package agent-shell-attention
-  ;;   :ensure nil
-  ;;   :vc (:url "https://github.com/ultronozm/agent-shell-attention.el")
-  ;;   :init (agent-shell-attention-mode 1))
+  
+  ;; Per-buffer attention status shown in ibuffer's `agent-status' column.
+  ;; Only updated from agent-shell events and window selection changes,
+  ;; so nothing runs during redisplay.
+  (defvar-local my/agent-shell-status nil
+    "Attention status: nil, `permission' or `unread'.")
+  (defun my/agent-shell--set-status (status)
+    "Set the current buffer's attention STATUS, refreshing visible ibuffers."
+    (unless (eq status my/agent-shell-status)
+      (setq my/agent-shell-status status)
+      (walk-windows (lambda (win)
+                      (with-current-buffer (window-buffer win)
+                        (when (derived-mode-p 'ibuffer-mode)
+                          (ibuffer-update nil t))))
+                    'nomini 'visible)))
+  (defun my/agent-shell--clear-unread (win)
+    "Clear unread status when WIN's agent buffer is selected."
+    (with-current-buffer (window-buffer win)
+      (when (and (eq win (selected-window))
+                 (eq my/agent-shell-status 'unread))
+        (my/agent-shell--set-status nil))))
+  (defun my/agent-shell-status-setup ()
+    "Track attention status for the current agent-shell buffer."
+    (dolist (hook '(window-selection-change-functions window-buffer-change-functions))
+      (add-hook hook #'my/agent-shell--clear-unread nil t))
+    (agent-shell-subscribe-to
+     :shell-buffer (current-buffer)
+     :on-event
+     (lambda (event)
+       (pcase (map-elt event :event)
+         ('permission-request (my/agent-shell--set-status 'permission))
+         ((or 'permission-response 'input-submitted) (my/agent-shell--set-status nil))
+         ('turn-complete
+          (my/agent-shell--set-status
+           (unless (or (eq (current-buffer) (window-buffer (selected-window)))
+                       (equal (map-nested-elt event '(:data :stop-reason)) "cancelled"))
+             'unread)))))))
+  (add-hook 'agent-shell-mode-hook #'my/agent-shell-status-setup)
   (use-package agent-shell-bookmark
     :after agent-shell
     :vc (:url "https://github.com/dcluna/agent-shell-bookmark.git"))
@@ -2825,23 +2755,18 @@ all other formats."
     :after (agent-shell-bookmark ol)
     :ensure nil
     :vc (:url "https://github.com/dcluna/agent-shell-bookmark.git"))
-  (use-package agent-review
-    :after agent-shell
-    :vc ( :url "https://github.com/nineluj/agent-review.git"
-          :rev :newest)
-    :commands (agent-review))
   (use-package agent-shell-tramp
     :ensure t
     :after (tramp agent-shell)
     :vc (:url "https://github.com/junyi-hou/agent-shell-tramp.git")
     :config
     (agent-shell-tramp-mode 1))
-  (use-package ob-agent-shell
-    :after (agent-shell org)
-    :vc (:url "https://github.com/eddof13/ob-agent-shell.git")
+  (use-package agent-shell-desktop
+    :ensure t
+    :vc (:url "https://github.com/timfel/agent-shell-desktop.el")
+    :after (agent-shell desktop)
     :config
-    (add-to-list 'org-babel-load-languages '(agent-shell . t)))
-  )
+    (agent-shell-desktop-mode 1)))
 (defun my/agent-shell--set-model (model &optional on-success)
   "Set session model.
 
@@ -2992,35 +2917,6 @@ Optionally, get notified of completion with ON-SUCCESS function."
             (nth 1 items)
           (nth 0 items))))))
 
-(defun my/agent-shell-delegate-to-worker (task file)
-  "Send TASK to a new worker agent, FILE being the file that response is written to.
-
-Example called like so
-(my/agent-shell-delegate-to-worker \"tell me about the C programming language\" \"/path/to/file.txt\")"
-  (let ((agent-shell-show-welcome-message nil)
-        (agent-shell-session-strategy 'new))
-    (let* ((worker-buffer
-            (agent-shell--start :config (agent-shell-goose-make-agent-config)
-                                :new-session t
-                                :no-focus t
-                                :session-strategy 'new)))
-
-      (agent-shell-subscribe-to
-       :shell-buffer worker-buffer
-       :event 'init-finished
-       :on-event (lambda (_event)
-                   (with-current-buffer worker-buffer
-                     (agent-shell--send-command :prompt task
-                                                :shell-buffer worker-buffer))))
-
-      (agent-shell-subscribe-to
-       :shell-buffer worker-buffer
-       :event 'turn-complete
-       :on-event (lambda (_event)
-                   (with-temp-file file
-                     (insert (with-current-buffer worker-buffer
-                               (shell-maker-last-output-or-fail))))
-                   (kill-buffer worker-buffer))))))
 
 (use-package kotlin-ts-mode
   :ensure t
