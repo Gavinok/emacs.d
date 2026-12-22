@@ -1948,7 +1948,17 @@ project's own spago (the system one is too old)."
           (lambda (_) (message "typed-completion loaded into %s"
                                (sly-connection-name))))))
 
-    (add-hook 'sly-connected-hook #'my/typed-completion-inject)))
+    (add-hook 'sly-connected-hook #'my/typed-completion-inject))
+  (use-package sly-flymake
+    :load-path "lisp/cl"
+    :after sly
+    :commands (sly-flymake-mode sly-flymake-status)
+    :hook (sly-editing-mode . sly-flymake-mode))
+  (use-package sly-sync-marks
+    :load-path "lisp/cl"
+    :after sly
+    :commands (sly-sync-marks-mode)
+    :hook (sly-editing-mode . sly-sync-marks-mode)))
 ;; (use-package inf-lisp
 ;;   :custom (inferior-lisp-program (concat "mise exec -- miser -l "  ros-config " -i")))
 

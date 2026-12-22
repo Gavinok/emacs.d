@@ -1,0 +1,1095 @@
+;;;; slynk-flymake.lisp: check a buffer with SBCL's compiler without running it.
+;;;;
+;;;; Prototype, SBCL only (uses sb-c / sb-kernel internals).
+;;;;
+;;;; Entry point: (slynk-flymake:check-buffer TEXT PACKAGE-NAME &key buffer-id clear-cache)
+;;;; returns (:diagnostics ((start end severity message data) ...) :stats (...))
+;;;; with 0-based character offsets into TEXT.
+;;;;
+;;;; How it stays side-effect free:
+;;;;  * Forms are read into a throwaway clone of their package, so new symbols
+;;;;    are not interned into the user's packages.  #. is disabled.
+;;;;  * Each top-level form is compiled inside (lambda () ...), so nothing is
+;;;;    processed as a top-level form: DEFUN, DEFMACRO, DEFVAR, DECLAIM, DEFSTRUCT,
+;;;;    EVAL-WHEN :COMPILE-TOPLEVEL and friends do nothing to the image, and the
+;;;;    compiled function is never called.
+;;;;  * What the rest of the buffer defines is supplied lexically instead:
+;;;;    MACROLET for new macros, FLET stubs for new functions (so calls get
+;;;;    argument-count checks), a local FTYPE for functions the image already has
+;;;;    (so an edited lambda list beats the stale one), SPECIAL for new DEFVARs,
+;;;;    SYMBOL-MACROLET for new constants, and buffer DECLAIMs as local declarations.
+
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (require :sb-introspect))
+
+(defpackage #:slynk-flymake
+  (:use #:cl)
+  (:export #:check-buffer #:clear-cache #:*report-notes* #:*use-typed-holes*
+           #:sync-status))
+
+(in-package #:slynk-flymake)
+
+(defvar *report-notes* nil "Also report SBCL optimization notes.")
+(defvar *use-typed-holes* t
+  "Ask slynk-typed-holes:hole-info about each hole when that package is loaded.")
+(defvar *lock* (sb-thread:make-mutex :name "slynk-flymake"))
+(defvar *cache* (make-hash-table :test 'equal) "buffer-id -> (time . table)")
+(defparameter *cache-ttl* 120 "Seconds a buffer's cache lives without a check.")
+
+(declaim (notinline %opaque))
+(defun %opaque (&rest args) (declare (ignore args)) nil)
+(declaim (ftype (function (&rest t) (values t &optional)) %opaque))
+
+;;;; ------------------------------------------------------------------
+;;;; Holes
+
+(defstruct (hole-marker (:constructor make-hole-marker (id))
+                        (:print-object (lambda (o s) (format s "#<hole ~D>" (hole-marker-id o)))))
+  id)
+
+(defstruct hole id start end marker symbol locals needed found)
+
+(defvar *holes*)
+(defvar *hole-counter*)
+
+(defun lexenv-locals (env)
+  (let ((vars '()))
+    (when env
+      (dolist (entry (sb-c::lexenv-vars env))
+        (let ((name (car entry)) (thing (cdr entry)))
+          (when (and (symbolp name) (symbol-package name)
+                     (typep thing 'sb-c::lambda-var)
+                     (not (assoc name vars)))
+            (push (cons name (or (ignore-errors (sb-kernel:type-specifier (sb-c::leaf-type thing))) t))
+                  vars)))))
+    (nreverse vars)))
+
+(defmacro %hole (id &environment env)
+  (let ((h (gethash id *holes*)))
+    (cond (h (setf (hole-found h) t
+                   (hole-locals h) (lexenv-locals env))
+             `',(hole-marker h))
+          (t nil))))
+
+;;;; ------------------------------------------------------------------
+;;;; Reading with positions
+
+(defun whitespacep (c) (member c '(#\Space #\Tab #\Newline #\Return #\Page #\Linefeed)))
+
+(defun delimiterp (char rt)
+  (or (whitespacep char)
+      (multiple-value-bind (fn non-term) (get-macro-character char rt)
+        (and fn (not non-term)))))
+
+(defun wrap-reader (fn map)
+  (lambda (stream char &rest more)
+    (let* ((start (1- (file-position stream)))
+           (values (multiple-value-list (apply fn stream char more))))
+      (when (and values (consp (car values)) (not (gethash (car values) map)))
+        (setf (gethash (car values) map) (cons start (file-position stream))))
+      (values-list values))))
+
+(defun make-hole-reader (base)
+  "`_' alone reads as a fresh uninterned symbol named \"_\".  Each one is bound by a
+SYMBOL-MACROLET around the form, so only `_'s in evaluated positions become holes;
+`_' used as a variable name (destructuring, LAMBDA lists, pattern matchers that look
+for a symbol named \"_\") keeps working."
+  (lambda (stream char)
+    (declare (ignore char))
+    (let ((start (1- (file-position stream)))
+          (next (peek-char nil stream nil nil)))
+      (cond ((or (null next) (delimiterp next base))
+             (if *read-suppress*
+                 nil
+                 (let* ((id (incf *hole-counter*))
+                        (sym (make-symbol "_")))
+                   (setf (gethash id *holes*)
+                         (make-hole :id id :start start :end (1+ start) :marker (make-hole-marker id)
+                                    :symbol sym))
+                   sym)))
+            (t ;; _foo: an ordinary symbol
+             (let ((chars (list #\_)))
+               (loop for c = (peek-char nil stream nil nil)
+                     while (and c (not (delimiterp c base)))
+                     do (push (read-char stream) chars))
+               (if *read-suppress*
+                   nil
+                   (let ((*readtable* base))
+                     (values (read-from-string (coerce (nreverse chars) 'string)))))))))))
+
+(defvar *read-eval-mode* :placeholder
+  "What #. does while checking: :PLACEHOLDER reads the form and stands in an unknown
+value without running it; T really evaluates it (as C-c C-c would); NIL is a read error.")
+
+(defvar *in-feature-expression* nil)
+
+(defvar *read-evals* '() "Positions of #. forms that were not evaluated.")
+
+(defun read-eval-placeholder (stream subchar arg)
+  (declare (ignore subchar arg))
+  (unless *read-suppress* (push (- (file-position stream) 2) *read-evals*))
+  (let ((form (read stream t nil t)))
+    (cond (*read-suppress* nil)
+          ((eq *read-eval-mode* t) (eval form))
+          ;; #+#.(...) : without running it we can't know, so treat the feature as absent.
+          (*in-feature-expression* '(:or))
+          (t '(%opaque)))))
+
+(defun sharp-plus-minus (stream subchar arg)
+  (declare (ignore arg))
+  (if *read-suppress*
+      (progn (read stream t nil t) (read stream t nil t) (values))
+      (let ((feature (let ((*package* (find-package :keyword))
+                           (*in-feature-expression* t))
+                       (read stream t nil t))))
+        (if (eq (and (sb-int:featurep feature) t) (char= subchar #\+))
+            (read stream t nil t)
+            (let ((*read-suppress* t)) (read stream t nil t) (values))))))
+
+(defun make-source-readtable (map)
+  (let* ((base (copy-readtable nil))
+         (rt (copy-readtable nil)))
+    (when (eq *read-eval-mode* :placeholder)
+      (set-dispatch-macro-character #\# #\. #'read-eval-placeholder rt)
+      (set-dispatch-macro-character #\# #\. #'read-eval-placeholder base))
+    (dolist (r (list rt base))
+      (set-dispatch-macro-character #\# #\+ #'sharp-plus-minus r)
+      (set-dispatch-macro-character #\# #\- #'sharp-plus-minus r))
+    (loop for code below 256
+          for char = (code-char code)
+          do (multiple-value-bind (fn non-term) (get-macro-character char base)
+               (when fn (set-macro-character char (wrap-reader fn map) non-term rt))))
+    (set-macro-character #\_ (make-hole-reader base) t rt)
+    rt))
+
+(defun form-start (text pos)
+  "First character at or after POS that is not whitespace or a comment."
+  (let ((n (length text)))
+    (loop
+      (cond ((>= pos n) (return (max 0 (1- n))))
+            ((whitespacep (char text pos)) (incf pos))
+            ((char= (char text pos) #\;)
+             (setf pos (or (position #\Newline text :start pos) n)))
+            ((and (char= (char text pos) #\#) (< (1+ pos) n) (char= (char text (1+ pos)) #\|))
+             (setf pos (let ((e (search "|#" text :start2 (+ pos 2)))) (if e (+ e 2) n))))
+            (t (return pos))))))
+
+;;;; Scratch packages: clones of the user's packages, deleted after the check.
+
+(defvar *scratch-counter* 0)
+
+(defun make-scratch-package (target)
+  (let* ((name (format nil "SLYNK-FLYMAKE-SCRATCH-~D" (incf *scratch-counter*)))
+         (p (make-package name :use (package-use-list target))))
+    (let ((shadows (package-shadowing-symbols target)))
+      (when shadows (shadowing-import shadows p)))
+    (do-symbols (s target)
+      (multiple-value-bind (sym status) (find-symbol (symbol-name s) target)
+        (when (and (member status '(:internal :external)) (eq sym s))
+          (multiple-value-bind (have hstatus) (find-symbol (symbol-name s) p)
+            (unless (and hstatus (eq have s))
+              (handler-case (import (list s) p)
+                (error () (shadowing-import (list s) p))))))))
+    (loop for (nick . pkg) in (sb-ext:package-local-nicknames target)
+          do (sb-ext:add-package-local-nickname nick pkg p))
+    p))
+
+(defstruct tl form start end target scratch)
+
+(defvar *defpackage-names* (make-hash-table :test 'eq :weakness :key))
+
+(defun package-from-defpackage (name options)
+  "A scratch package standing in for a DEFPACKAGE that the image has not loaded.
+It is its own target, so its scratch clone is itself."
+  (let* ((use (or (loop for o in options when (and (consp o) (eq (car o) :use))
+                          append (remove nil (mapcar #'find-package (cdr o))))
+                  (list (find-package :cl))))
+         (p (make-package (format nil "SLYNK-FLYMAKE-SCRATCH-~D" (incf *scratch-counter*)) :use use)))
+    (setf (gethash p *defpackage-names*) (string-upcase name))
+    (dolist (o options p)
+      (when (consp o)
+        (ignore-errors
+         (case (car o)
+           (:shadow (dolist (n (cdr o)) (shadow (string n) p)))
+           (:shadowing-import-from
+            (let ((from (find-package (second o))))
+              (when from (dolist (n (cddr o))
+                           (let ((s (find-symbol (string n) from))) (when s (shadowing-import (list s) p)))))))
+           (:import-from
+            (let ((from (find-package (second o))))
+              (when from (dolist (n (cddr o))
+                           (let ((s (find-symbol (string n) from))) (when s (import (list s) p)))))))
+           (:local-nicknames
+            (dolist (pair (cdr o))
+              (let ((real (find-package (second pair))))
+                (when real (sb-ext:add-package-local-nickname (string (first pair)) real p)))))))))))
+
+(defun clean-package-name (name)
+  "NAME as Emacs sends it (\"foo\", \":foo\", \"#:foo\") without the decoration."
+  (let ((s (string-trim " \"" (or name ""))))
+    (when (and (> (length s) 1) (string= "#:" s :end2 2)) (setf s (subseq s 2)))
+    (when (and (> (length s) 0) (char= (char s 0) #\:)) (setf s (subseq s 1)))
+    s))
+
+(defun resolve-package (name)
+  "The package NAME names.
+Second value is true when no such package exists and CL-USER is used instead."
+  (let ((s (clean-package-name name)))
+    (let ((p (and (plusp (length s)) (or (find-package s) (find-package (string-upcase s))))))
+      (if p
+          (values p nil)
+          (values (find-package "CL-USER") (plusp (length s)))))))
+
+(defun guess-package (name)
+  (values (resolve-package name)))
+
+(defun read-toplevel-forms (text initial map)
+  "Returns (values tls diags scratch-packages)."
+  (let ((rt (make-source-readtable map))
+        (scratch (make-hash-table))
+        (tls '()) (diags '()) (defpackages '()))
+    (flet ((scratch-for (pkg)
+             (or (gethash pkg scratch)
+                 (setf (gethash pkg scratch)
+                       (if (search "SLYNK-FLYMAKE-SCRATCH-" (package-name pkg)) pkg (make-scratch-package pkg)))))
+           (err (start end fmt &rest args)
+             (push (list start (max end (1+ start)) :error (apply #'format nil fmt args) nil) diags)))
+      (let ((target initial))
+        (with-input-from-string (s text)
+          (let ((*readtable* rt) (*read-eval* (eq *read-eval-mode* t))
+                (*package* (scratch-for initial)))
+            (loop
+             (tagbody
+              (let ((before (file-position s)) form)
+                (handler-case (setf form (read-preserving-whitespace s nil s))
+                  (end-of-file ()
+                    (let ((p (form-start text before)))
+                      (err p (1+ p) "Unfinished form: the reader reached the end of the buffer"))
+                    (return))
+                  (error (e)
+                    (let ((p (min (max 0 (1- (file-position s))) (max 0 (1- (length text))))))
+                      (err p (1+ p) "Read error: ~A" (condition-message e))
+                      ;; Carry on from the next line that starts with an open paren.
+                      (let ((next (search (format nil "~%(") text :start2 (max p before))))
+                        (if next (file-position s (1+ next)) (return))))
+                    (setf form :skip)))
+                (when (eq form s) (return))
+                (when (eq form :skip) (go next))
+                (let* ((range (and (consp form) (gethash form map)))
+                       (start (if range (car range) (form-start text before)))
+                       (end (file-position s)))
+                  (push (make-tl :form form :start start :end end :target target :scratch *package*) tls)
+                  (when (and (consp form) (eq (car form) 'defpackage) (consp (cdr form)))
+                    (push (cons (string (second form)) (cddr form)) defpackages))
+                  (when (and (consp form) (eq (car form) 'in-package) (consp (cdr form)))
+                    (let ((pkg (or (find-package (second form))
+                                   (let ((d (assoc (string (second form)) defpackages :test #'string-equal)))
+                                     (and d (setf (gethash d scratch) (package-from-defpackage (car d) (cdr d))))))))
+                      (cond (pkg (setf target pkg *package* (scratch-for pkg)))
+                            (t (err start end "Package ~A does not exist in the Lisp image yet; load its DEFPACKAGE to check the rest of this buffer"
+                                    (second form))
+                               (return)))))))
+              next))))
+        (values (nreverse tls) (nreverse diags)
+                (loop for k being the hash-keys of scratch using (hash-value v) collect (cons k v)))))))
+
+;;;; ------------------------------------------------------------------
+;;;; What the buffer defines
+
+(defstruct ctx
+  (macros '()) (funs '()) (ftypes '()) (specials '()) (consts '()) (declares '()) (types '()))
+
+(defun arg-var (i) (intern (format nil "ARG~D" i) '#:slynk-flymake))
+
+(defun parse-lambda-list (ll &key method)
+  "Returns (values stub-lambda-list ftype-arg-list)."
+  (let ((stub '()) (types '()) (state :req) (i 0) (keys nil) (aok nil))
+    (loop for tail = ll then (cdr tail)
+          while (consp tail)
+          for x = (car tail)
+          do (cond ((member x '(&optional &rest &body &key &allow-other-keys))
+                    (let ((kw (if (eq x '&body) '&rest x)))
+                      (when (eq kw '&key) (setf keys t))
+                      (when (eq kw '&allow-other-keys) (setf aok t))
+                      (push kw stub) (push kw types) (setf state kw)))
+                   ((member x '(&aux &environment &whole)) (loop-finish))
+                   (t (let ((v (arg-var (incf i))))
+                        (case state
+                          ((:req &optional &rest) (push v stub) (push t types))
+                          (&key (let ((key (cond ((symbolp x) (intern (symbol-name x) :keyword))
+                                                 ((consp (car x)) (caar x))
+                                                 (t (intern (symbol-name (car x)) :keyword)))))
+                                  (push `((,key ,v)) stub)
+                                  (push `(,key t) types)))
+                          (t nil))))))
+    (when (and method keys (not aok))
+      (push '&allow-other-keys stub) (push '&allow-other-keys types))
+    (values (nreverse stub) (nreverse types))))
+
+(defun defined-function-p (name)
+  (and (ignore-errors (fboundp name))
+       (not (and (symbolp name) (or (macro-function name) (special-operator-p name))))))
+
+(defun add-fun (ctx name ll &key method kind)
+  (when (or (symbolp name) (and (consp name) (eq (car name) 'setf)))
+    (unless (assoc name (ctx-funs ctx) :test #'equal)
+      (push (list name ll method kind) (ctx-funs ctx)))))
+
+(defun struct-functions (ctx form)
+  (destructuring-bind (name-opts &rest slots) (cdr form)
+    (let* ((name (if (consp name-opts) (car name-opts) name-opts))
+           (opts (if (consp name-opts) (cdr name-opts) nil))
+           (sname (symbol-name name))
+           (conc (format nil "~A-" sname))
+           (ctors '()) (default-ctor t)
+           (pred (format nil "~A-P" sname))
+           (copier (format nil "COPY-~A" sname)))
+      (push name (ctx-types ctx))
+      (dolist (o opts)
+        (let ((k (if (consp o) (car o) o)) (args (if (consp o) (cdr o) nil)))
+          (case k
+            (:conc-name (setf conc (if (and args (car args)) (string (car args)) "")))
+            (:constructor (cond ((null args))
+                                ((null (car args)) (setf default-ctor nil))
+                                (t (setf default-ctor nil)
+                                   (push (if (cdr args) (cons (car args) (cadr args)) (cons (car args) :keys)) ctors))))
+            (:predicate (setf pred (and args (car args) (string (car args)))))
+            (:copier (setf copier (and args (car args) (string (car args))))))))
+      (when default-ctor (push (cons (format nil "MAKE-~A" sname) :keys) ctors))
+      (dolist (c ctors)
+        (let ((cname (if (stringp (car c)) (intern (car c)) (car c))))
+          (add-fun ctx cname (if (eq (cdr c) :keys) '(&key &allow-other-keys) (cdr c)) :kind :struct)))
+      (when pred (add-fun ctx (intern pred) '(x) :kind :struct))
+      (when copier (add-fun ctx (intern copier) '(x) :kind :struct))
+      (dolist (slot (if (stringp (car slots)) (cdr slots) slots))
+        (let* ((sn (if (consp slot) (car slot) slot))
+               (acc (intern (concatenate 'string conc (symbol-name sn)))))
+          (add-fun ctx acc '(x) :kind :struct)
+          (add-fun ctx `(setf ,acc) '(v x) :kind :struct))))))
+
+(defun class-functions (ctx form)
+  (destructuring-bind (name supers &optional slots &rest options) (cdr form)
+    (declare (ignore supers options))
+    (push name (ctx-types ctx))
+    (dolist (slot slots)
+      (when (consp slot)
+        (loop for (k v) on (cdr slot) by #'cddr
+              do (case k
+                   (:reader (add-fun ctx v '(x) :method t :kind :class))
+                   (:writer (add-fun ctx v '(v x) :method t :kind :class))
+                   (:accessor (add-fun ctx v '(x) :method t :kind :class)
+                    (add-fun ctx `(setf ,v) '(v x) :method t :kind :class))))))))
+
+(defun collect-form (ctx form)
+  (when (consp form)
+    (ignore-errors
+     (case (car form)
+       ((progn locally) (dolist (f (cdr form)) (collect-form ctx f)))
+       (eval-when (dolist (f (cddr form)) (collect-form ctx f)))
+       ((defun defgeneric) (add-fun ctx (second form) (third form) :kind (car form)))
+       (defmethod (let ((rest (cddr form)))
+                    (loop while (and rest (atom (car rest))) do (pop rest))
+                    (add-fun ctx (second form) (car rest) :method t :kind :method)))
+       (defmacro (unless (and (symbolp (second form)) (macro-function (second form)))
+                   (push (cdr form) (ctx-macros ctx))))
+       ((defvar defparameter)
+        (let ((n (second form)))
+          (unless (eq (sb-int:info :variable :kind n) :special)
+            (pushnew n (ctx-specials ctx)))))
+       (defconstant (unless (boundp (second form))
+                      (push (list (second form) '(%opaque)) (ctx-consts ctx))))
+       (defstruct (struct-functions ctx form))
+       ((defclass define-condition) (class-functions ctx form))
+       (deftype (push (second form) (ctx-types ctx)))
+       (declaim (dolist (spec (cdr form))
+                  (when (consp spec)
+                    (case (car spec)
+                      (special (dolist (n (cdr spec))
+                                 (unless (eq (sb-int:info :variable :kind n) :special)
+                                   (pushnew n (ctx-specials ctx)))))
+                      ((ftype type optimize)
+                       (push spec (ctx-declares ctx)))))))))))
+
+(defun collect-definitions (tls)
+  (let ((ctx (make-ctx)))
+    (dolist (tl tls)
+      (let ((*package* (tl-scratch tl)))
+        (collect-form ctx (tl-form tl))))
+    ctx))
+
+;;;; Per-form wrapper: only the definitions this form mentions.
+
+(defun flatten (x)
+  (cond ((null x) nil) ((atom x) (list x)) (t (append (flatten (car x)) (flatten (cdr x))))))
+
+(defun symbols-in (tree &optional (table (make-hash-table :test 'eq)))
+  (let ((seen (make-hash-table :test 'eq)))
+    (labels ((walk (x)
+               (cond ((symbolp x) (setf (gethash x table) t))
+                     ((consp x) (unless (gethash x seen)
+                                  (setf (gethash x seen) t)
+                                  (walk (car x)) (walk (cdr x)))))))
+      (walk tree))
+    table))
+
+(defun fun-name-symbol (name) (if (consp name) (second name) name))
+
+(defun form-context (form ctx)
+  "Returns (values macros consts stubs stub-names declares)."
+  (let* ((syms (symbols-in form))
+         (mentioned (lambda (s) (gethash s syms)))
+         (macros (remove-if-not mentioned (ctx-macros ctx) :key #'car)))
+    ;; Names used inside the expansions of buffer macros count too.
+    (dolist (m macros) (symbols-in (cddr m) syms))
+    (let ((stubs '()) (stub-names '()) (ftypes '())
+          (declared-ftype (make-hash-table :test 'equal)))
+      (dolist (d (ctx-declares ctx))
+        (when (eq (car d) 'ftype) (dolist (n (cddr d)) (setf (gethash n declared-ftype) t))))
+      (dolist (f (ctx-funs ctx))
+        (destructuring-bind (name ll method kind) f
+          (when (funcall mentioned (fun-name-symbol name))
+            (multiple-value-bind (stub-ll types) (parse-lambda-list ll :method method)
+              (cond ((not (defined-function-p name))
+                     (push `(,name ,stub-ll
+                                   (declare (ignorable ,@(remove-if (lambda (x) (or (not (symbolp x)) (keywordp x) (member x lambda-list-keywords)))
+                                                                     (flatten stub-ll))))
+                                   (%opaque))
+                           stubs)
+                     (push name stub-names))
+                    ((and (member kind '(defun defgeneric)) (not (gethash name declared-ftype)))
+                     (push `(ftype (function ,types *) ,name) ftypes)))))))
+      (values macros
+              (remove-if-not mentioned (ctx-consts ctx) :key #'car)
+              (nreverse stubs) stub-names
+              (append (let ((sp (remove-if-not mentioned (ctx-specials ctx))))
+                        (and sp `((special ,@sp))))
+                      ftypes
+                      (remove-if-not (lambda (d)
+                                       (or (eq (car d) 'optimize)
+                                           (some mentioned (if (member (car d) '(ftype type)) (cddr d) (cdr d)))))
+                                     (ctx-declares ctx)))))))
+
+(defparameter *form-path* '(0 2 2 2 3 2 2)
+  "Source path from the wrapper lambda to the user's form.")
+
+(defun wrap-form (form macros consts stubs stub-names declares holes)
+  `(lambda ()
+     (macrolet ,macros
+       (symbol-macrolet ,consts
+         (flet ,stubs
+           (declare (notinline ,@stub-names))
+           (locally (declare ,@declares)
+             (symbol-macrolet ,(mapcar (lambda (h) `(,(hole-symbol h) (%hole ,(hole-id h)))) holes)
+               ,form)))))))
+
+;;;; ------------------------------------------------------------------
+;;;; Conditions -> diagnostics
+
+(defvar *scratch-names* '() "List of (scratch-name . real-name) for message cleanup.")
+
+(defun collapse (s)
+  (with-output-to-string (out)
+    (let ((space nil) (started nil))
+      (loop for c across s
+            do (if (whitespacep c)
+                   (setf space t)
+                   (progn (when (and space started) (write-char #\Space out))
+                          (setf space nil started t)
+                          (write-char c out)))))))
+
+(defun replace-all (s old new)
+  (with-output-to-string (out)
+    (loop with start = 0
+          for pos = (search old s :start2 start)
+          do (write-string s out :start start :end (or pos (length s)))
+             (if pos (progn (write-string new out) (setf start (+ pos (length old)))) (return)))))
+
+(defun condition-message (c)
+  (let ((s (handler-case
+               (let ((*print-right-margin* most-positive-fixnum)
+                     (sb-int:*print-condition-references* nil))
+                 (princ-to-string c))
+             (error () (format nil "~A" (type-of c))))))
+    (setf s (replace-all (collapse s) " Use *BREAK-ON-SIGNALS* to intercept." ""))
+    (loop for (scratch . real) in *scratch-names*
+          do (setf s (replace-all s (concatenate 'string scratch "::") "")
+                   s (replace-all s scratch real)))
+    s))
+
+(defun context-path ()
+  (let ((ctx sb-c::*compiler-error-context*))
+    (cond ((sb-c::node-p ctx)
+           (values (reverse (sb-c::source-path-original-source (sb-c::node-source-path ctx))) nil))
+          ((sb-c::compiler-error-context-p ctx)
+           (values (reverse (sb-c::compiler-error-context-original-source-path ctx)) nil))
+          ((consp ctx) (values nil ctx))
+          (t (values nil nil)))))
+
+(defun locate (form map default)
+  "Range (start . end) for the current compiler context, or DEFAULT."
+  (multiple-value-bind (path direct) (context-path)
+    (cond (direct (or (gethash direct map) default))
+          ((and path (>= (length path) (length *form-path*))
+                (equal (subseq path 0 (length *form-path*)) *form-path*))
+           (let ((cur form) (best (gethash form map)))
+             (dolist (i (nthcdr (length *form-path*) path))
+               (setf cur (and (consp cur) (ignore-errors (nth i cur))))
+               (let ((r (and (consp cur) (gethash cur map))))
+                 (when r (setf best r))))
+             (or best default)))
+          (t default))))
+
+(defun tree-contains (tree x)
+  (or (eq tree x)
+      (and (consp tree) (or (tree-contains (car tree) x) (tree-contains (cdr tree) x)))))
+
+(defun normalize-arg (a)
+  (if (typep a 'sb-kernel:ctype) (ignore-errors (sb-kernel:type-specifier a)) a))
+
+(defun hole-of-condition (c)
+  "If C is a type conflict caused by a hole's marker, return (values hole needed-type)."
+  (when (typep c 'simple-condition)
+    (let ((args (mapcar #'normalize-arg (ignore-errors (simple-condition-format-arguments c)))))
+      (loop for h being the hash-values of *holes*
+            when (some (lambda (a) (tree-contains a (hole-marker h))) args)
+              return (values h
+                             (car (last (remove-if-not
+                                         (lambda (a)
+                                           (and (or (symbolp a) (consp a)) a
+                                                (not (tree-contains a (hole-marker h)))
+                                                (ignore-errors (sb-ext:valid-type-specifier-p a))))
+                                         args))))))))
+
+(defvar *text* "")
+
+
+
+(defun token-char-p (c)
+  (not (or (whitespacep c) (member c '(#\( #\) #\' #\` #\, #\" #\;)))))
+
+(defun macro-call-range (msg range)
+  "For \"during macroexpansion of (FOO ...)\", the range of the first (foo in RANGE."
+  (let ((p (and msg (search "during macroexpansion of (" msg))))
+    (when p
+      (let* ((start (+ p (length "during macroexpansion of ")))
+             (end (or (position-if (lambda (ch) (member ch '(#\Space #\Newline #\)))) msg :start (1+ start))
+                      (length msg)))
+             (head (subseq msg start end))
+             (pos (search head *text* :start2 (car range) :end2 (cdr range) :test #'char-equal)))
+        (when pos (cons pos (+ pos (length head))))))))
+
+(defun narrow (range c tl)
+  "When RANGE is a whole top-level or DEFUN-sized form, point at something smaller:
+the macro call for a macroexpansion error, or the first appearance of the symbol the
+condition names."
+  (let ((text *text*)
+        (range (if (and (= (car range) (tl-start tl)) (<= (cdr range) (1+ (tl-start tl))))
+                   (cons (tl-start tl) (tl-end tl))
+                   range)))
+    (or (macro-call-range (ignore-errors (princ-to-string c)) range)
+        (and (or (> (- (cdr range) (car range)) 40) (= (car range) (tl-start tl)))
+             (typep c 'simple-condition)
+             (let ((sym (find-if (lambda (a) (and (symbolp a) a (not (keywordp a))))
+                                 (ignore-errors (simple-condition-format-arguments c)))))
+               (when sym
+                 (let ((name (symbol-name sym)) (start (max (car range) (tl-start tl))))
+                   (loop for pos = (search name text :start2 (1+ start) :end2 (cdr range) :test #'char-equal)
+                           then (search name text :start2 (1+ pos) :end2 (cdr range) :test #'char-equal)
+                         while pos
+                         when (and (not (token-char-p (char text (1- pos))))
+                                   (or (>= (+ pos (length name)) (length text))
+                                       (not (token-char-p (char text (+ pos (length name)))))))
+                           return (cons pos (+ pos (length name))))))))
+        range)))
+
+(defun tl-holes (tl)
+  (loop for h being the hash-values of *holes*
+        when (and (>= (hole-start h) (tl-start tl)) (< (hole-start h) (tl-end tl)))
+          collect h))
+
+(defun mentions-hole-symbol-p (c)
+  "True for warnings about a `_' that is only a variable name (unused, ignored...)."
+  (and (typep c 'simple-condition)
+       (some (lambda (a) (and (symbolp a) a (null (symbol-package a)) (string= (symbol-name a) "_")))
+             (ignore-errors (simple-condition-format-arguments c)))))
+
+(defun compile-form (tl ctx map)
+  "Compile one top-level form. Returns a list of diagnostics."
+  (let* ((form (tl-form tl))
+         (default (cons (tl-start tl) (min (tl-end tl) (+ (tl-start tl) 1))))
+         (diags '())
+         (has-hole (tl-holes tl)))
+    (when (or (atom form) (eq (car form) 'declaim)) (return-from compile-form nil))
+    (multiple-value-bind (macros consts stubs stub-names declares) (form-context form ctx)
+      (let ((wrapper (wrap-form form macros consts stubs stub-names declares (tl-holes tl))))
+        (flet ((add (severity c)
+                 (let ((range (narrow (locate form map default) c tl))
+                       (msg (condition-message c)))
+                   (unless (or (and has-hole (search "never used" msg))
+                               (and (eq severity :style-warning)
+                                (some (lambda (ty) (search (format nil "~A" ty) msg :test #'char-equal))
+                                      (ctx-types ctx))
+                                (search "undefined type" msg :test #'char-equal)))
+                     (pushnew (list (car range) (cdr range) severity msg nil) diags :test #'equal)))))
+          (handler-bind
+              ((sb-ext:compiler-note
+                 (lambda (c)
+                   (when (and *report-notes* (not (typep c 'sb-ext:code-deletion-note))) (add :note c))
+                   (muffle-warning c)))
+               (sb-c:compiler-error (lambda (c) (add :error c)))
+               (warning
+                 (lambda (c)
+                   (multiple-value-bind (h needed) (hole-of-condition c)
+                     (cond (h (unless (hole-needed h) (setf (hole-needed h) (or needed t))))
+                           ((mentions-hole-symbol-p c))
+                           ((search "DECLAIM where DECLARE" (ignore-errors (princ-to-string c)))) ; our wrapper's doing
+                           (t (add (if (typep c 'style-warning) :style-warning :warning) c))))
+                   (muffle-warning c))))
+            (handler-case
+                (let ((*error-output* (make-broadcast-stream))
+                      (*standard-output* (make-broadcast-stream))
+                      (*package* (tl-scratch tl)))
+                  ;; Compiling a call to an undefined function records an "assumed type"
+                  ;; for it in the global info database.  Put those back afterwards.
+                  (let ((saved (loop for sym being the hash-keys of (symbols-in form)
+                                     when (and sym (not (fboundp sym)))
+                                       collect (cons sym (sb-int:info :function :assumed-type sym)))))
+                    (unwind-protect
+                         (with-compilation-unit (:override t)
+                           (compile nil wrapper))
+                      (loop for (sym . old) in saved
+                            unless (eq old (sb-int:info :function :assumed-type sym))
+                              do (if old
+                                     (setf (sb-int:info :function :assumed-type sym) old)
+                                     (sb-int:clear-info :function :assumed-type sym))))))
+              (error (e)
+                (push (list (car default) (cdr default) :error (collapse (princ-to-string e)) nil) diags)))))))
+    (when (find :error diags :key #'third)
+      (setf diags (remove-if (lambda (d) (search "never used" (fourth d))) diags)))
+    (nreverse diags)))
+
+;;;; Hole diagnostics
+
+(defun fun-return-ctype (name)
+  (let ((ft (ignore-errors (sb-int:global-ftype name))))
+    (when (typep ft 'sb-kernel:fun-type)
+      (ignore-errors (sb-kernel:single-value-type (sb-kernel:fun-type-returns ft))))))
+
+(defun fallback-globals (needed target limit)
+  (let ((ntype (ignore-errors (sb-kernel:specifier-type needed)))
+        (out '()))
+    (when (and ntype (not (eq needed t)))
+      (flet ((consider (s)
+               (when (and (defined-function-p s) (not (member s out)))
+                 (let ((rt (fun-return-ctype s)))
+                   (when (and rt (not (eq rt sb-kernel:*empty-type*))
+                              (sb-kernel:csubtypep rt ntype))
+                     (push s out))))))
+        (do-symbols (s target)
+          (when (eq (symbol-package s) target) (consider s)))
+        (let ((own (sort (copy-list out) #'string< :key #'symbol-name)))
+          (setf out '())
+          (do-external-symbols (s :cl) (consider s))
+          (setf out (append own (sort out #'string< :key #'symbol-name))))))
+    (subseq out 0 (min limit (length out)))))
+
+(defun typed-holes-query ()
+  (and *use-typed-holes*
+       (let ((p (find-package "SLYNK-TYPED-HOLES")))
+         (and p (let ((s (find-symbol "HOLE-INFO" p))) (and s (fboundp s) s))))))
+
+(defun hole-diagnostic (h tl text)
+  (let* ((q (typed-holes-query))
+         (info (and q (ignore-errors
+                       (funcall q (subseq text (tl-start tl) (tl-end tl))
+                                (- (hole-start h) (tl-start tl)) (- (hole-end h) (tl-start tl))
+                                :package (package-name (tl-target tl)) :limit 8)))))
+    (let ((*package* (tl-scratch tl)))
+      (if (and info (getf info :found))
+          (let* ((need (getf info :need))
+                 (locals (loop for l in (getf info :locals)
+                               unless (eq (getf l :fit) :no) collect (string-downcase (princ-to-string (getf l :name)))))
+                 (globals (loop for g in (getf info :globals)
+                                collect (let ((n (string-downcase (princ-to-string (getf g :name)))))
+                                          (if (eq (getf g :kind) :function) (format nil "(~A ...)" n) n)))))
+            (list (hole-start h) (hole-end h) :hole
+                  (format nil "Hole needs ~A~@[ (~A)~]~@[; locals: ~{~A~^, ~}~]~@[; functions: ~{~A~^, ~}~]"
+                          need (getf info :why) (subseq locals 0 (min 6 (length locals)))
+                          (subseq globals 0 (min 6 (length globals))))
+                  (list :needed need :candidates (append locals globals) :source "slynk-typed-holes")))
+          (let* ((needed (or (hole-needed h) t))
+                 (need (string-downcase (prin1-to-string needed)))
+                 (ntype (ignore-errors (sb-kernel:specifier-type needed)))
+                 (fits '()) (maybe '()))
+            (dolist (l (hole-locals h))
+              (let ((lt (ignore-errors (sb-kernel:specifier-type (cdr l))))
+                    (name (string-downcase (princ-to-string (car l)))))
+                (cond ((or (eq needed t) (null ntype)) (push name fits))
+                      ((eq (cdr l) t) (push name maybe))
+                      ((and lt (sb-kernel:csubtypep lt ntype)) (push name fits)))))
+            (let ((globals (mapcar (lambda (s) (format nil "(~(~A~) ...)" s))
+                                   (fallback-globals needed (tl-target tl) 6))))
+              (list (hole-start h) (hole-end h) :hole
+                    (if (hole-found h)
+                        (format nil "Hole needs ~A~@[; locals: ~{~A~^, ~}~]~@[; untyped locals: ~{~A~^, ~}~]~@[; functions: ~{~A~^, ~}~]"
+                                need (reverse fits) (reverse maybe) globals)
+                        "Hole is not in an evaluated position (or its code is unreachable)")
+                    (list :needed need :candidates (append (reverse fits) (reverse maybe) globals)
+                          :source "built-in"))))))))
+
+;;;; ------------------------------------------------------------------
+;;;; Entry point
+
+(defun target-name (pkg)
+  (or (gethash pkg *defpackage-names*) (package-name pkg)))
+
+(defun clear-cache (&optional buffer-id)
+  (sb-thread:with-recursive-lock (*lock*)
+    (if buffer-id (remhash buffer-id *cache*) (clrhash *cache*)))
+  t)
+
+(defun context-key (tl macros consts stubs declares)
+  (let ((*package* (tl-scratch tl)) (*print-pretty* nil) (*print-circle* t) (*print-readably* nil))
+    (prin1-to-string (list (target-name (tl-target tl)) macros consts
+                           (mapcar (lambda (s) (list (first s) (second s))) stubs) declares))))
+
+(defun check-buffer (text package-name &key buffer-id clear-cache repl)
+  (sb-thread:with-recursive-lock (*lock*)
+    (let* ((t0 (get-internal-real-time))
+           (map (make-hash-table :test 'eq))
+           (*holes* (make-hash-table))
+           (*hole-counter* 0)
+           (*text* text)
+           (*read-evals* '())
+           (now (get-universal-time))
+           (old (let ((e (and buffer-id (gethash buffer-id *cache*))))
+                  (if (and e (not clear-cache) (< (- now (car e)) *cache-ttl*)) (cdr e) (make-hash-table :test 'equal))))
+           (new (make-hash-table :test 'equal))
+           (diags '()) (compiled 0) (cached 0) (scratch '()) (ntls 0))
+      (unwind-protect
+           (multiple-value-bind (tls read-diags scratch-alist)
+               (read-toplevel-forms text (guess-package package-name) map)
+             (setf scratch scratch-alist ntls (length tls))
+             (when (and (nth-value 1 (resolve-package package-name))
+                        ;; If the buffer's own DEFPACKAGE or IN-PACKAGE names it, the
+                        ;; reader already handles it (or reports it at the IN-PACKAGE).
+                        (notany (lambda (tl)
+                                  (let ((f (tl-form tl)))
+                                    (and (consp f) (member (car f) '(in-package defpackage))
+                                         (consp (cdr f))
+                                         (typep (second f) '(or symbol string))
+                                         (string-equal (string (second f))
+                                                       (clean-package-name package-name)))))
+                                tls))
+               ;; Otherwise a buffer checked in the wrong package just looks clean, or
+               ;; full of confusing undefined-symbol warnings.
+               (let ((p (form-start text 0)))
+                 (push (list p (1+ p) :note
+                             (format nil "Package ~A is not in the Lisp image, so this buffer was checked in CL-USER; load its DEFPACKAGE first"
+                                     package-name)
+                             nil)
+                       read-diags)))
+             (let ((*scratch-names* (mapcar (lambda (e)
+                                              (cons (package-name (cdr e))
+                                                    (if (consp (car e)) (string-upcase (caar e)) (package-name (car e)))))
+                                            scratch-alist))
+                   (ctx (collect-definitions tls)))
+               (dolist (tl tls)
+                 (let* ((form (tl-form tl))
+                        (key (multiple-value-bind (macros consts stubs stub-names declares)
+                                 (let ((*package* (tl-scratch tl))) (form-context form ctx))
+                               (declare (ignore stub-names))
+                               (concatenate 'string (subseq text (tl-start tl) (tl-end tl))
+                                            (string (code-char 0))
+                                            (context-key tl macros consts stubs declares))))
+                        (hit (nth-value 1 (gethash key old)))
+                        (rel (if hit
+                                 (gethash key old)
+                                 (let* ((ds (append (compile-form tl ctx map)
+                                                    (loop for h in (tl-holes tl)
+                                                          when (hole-found h)
+                                                            collect (hole-diagnostic h tl text)))))
+                                   (incf compiled)
+                                   (mapcar (lambda (d) (list* (- (first d) (tl-start tl)) (- (second d) (tl-start tl)) (cddr d)))
+                                           ds)))))
+                   (let ((re (find-if (lambda (p) (and (>= p (tl-start tl)) (< p (tl-end tl)))) *read-evals*)))
+                     (when re
+                       ;; Code read through #. was not evaluated, so what the compiler says
+                       ;; here is unreliable: keep holes only, and say why.
+                       (setf rel (cons (list (- re (tl-start tl)) (- (+ re 2) (tl-start tl)) :note
+                                             "Not checked: this form uses #., which is not evaluated while checking" nil)
+                                       (remove-if-not (lambda (d) (eq (third d) :hole)) rel)))))
+                   (when hit (incf cached))
+                   (setf (gethash key new) rel)
+                   (dolist (d rel)
+                     (push (list* (+ (first d) (tl-start tl)) (+ (second d) (tl-start tl)) (cddr d)) diags))))
+               ;; At a REPL prompt the input is usually unfinished while you type.
+               (when repl
+                 (setf read-diags (remove-if (lambda (d) (search "Unfinished form" (fourth d))) read-diags)))
+               (setf diags (append (mapcar (lambda (d) (list* (first d) (second d) (third d)
+                                                             (let ((m (fourth d)))
+                                                               (loop for (scr . real) in *scratch-names*
+                                                                     do (setf m (replace-all m scr real)))
+                                                               m)
+                                                             (cddddr d)))
+                                           read-diags)
+                                   (nreverse diags)))))
+        (dolist (e scratch) (ignore-errors (delete-package (cdr e)))))
+      (when buffer-id (setf (gethash buffer-id *cache*) (cons now new)))
+      (list :diagnostics diags
+            :stats (list :forms ntls :compiled compiled :cached cached
+                         :ms (round (* 1000 (- (get-internal-real-time) t0)) internal-time-units-per-second))))))
+
+
+;;;; ------------------------------------------------------------------
+;;;; Out-of-sync marks: is what this buffer defines what the image is running?
+;;;;
+;;;; For each top-level definition the answer comes from the image alone:
+;;;;  * not defined at all                               -> :missing
+;;;;  * defined from another file, or evaluated directly -> :elsewhere
+;;;;  * compiled with C-c C-c: SBCL keeps the exact text
+;;;;    it compiled, so compare with the buffer's form    -> :synced / :edited
+;;;;  * loaded from this file (C-c C-k, ASDF): if the file
+;;;;    on disk is the one that was loaded, compare with it -> :synced / :edited
+;;;;    if the file was saved after loading              -> :file-saved
+;;;; Lambda lists and slot names are compared too, to say what changed.
+
+(defun scratch-symbol-p (s)
+  (or (null (symbol-package s))
+      (search "SLYNK-FLYMAKE-SCRATCH-" (package-name (symbol-package s)))))
+
+(defun same-form-p (a b)
+  "Structural equality, treating new symbols from different scratch reads as equal by name."
+  (cond ((and (consp a) (consp b))
+         (and (same-form-p (car a) (car b)) (same-form-p (cdr a) (cdr b))))
+        ((and (symbolp a) (symbolp b))
+         (or (eq a b)
+             (and (string= (symbol-name a) (symbol-name b))
+                  (or (scratch-symbol-p a) (scratch-symbol-p b)))))
+        ((and (stringp a) (stringp b)) (string= a b))
+        ((or (consp a) (consp b)) nil)
+        ;; Backquote commas are structures holding forms.
+        ((and (typep a 'sb-impl::comma) (typep b 'sb-impl::comma))
+         (and (eql (sb-impl::comma-kind a) (sb-impl::comma-kind b))
+              (same-form-p (sb-impl::comma-expr a) (sb-impl::comma-expr b))))
+        ((and (vectorp a) (vectorp b) (not (stringp a)) (not (stringp b)))
+         (and (= (length a) (length b)) (every #'same-form-p a b)))
+        (t (equalp a b))))
+
+(defun definition-key (form)
+  "Returns (values kind name) for a top-level definition, or NIL."
+  (when (and (consp form) (consp (cdr form)))
+    (let ((name (second form)))
+      (case (car form)
+        (defun (values :function name))
+        (defmacro (values :macro name))
+        (defgeneric (values :generic-function name))
+        ((defvar defparameter) (values :variable name))
+        (defconstant (values :constant name))
+        (defstruct (values :structure (if (consp name) (car name) name)))
+        (defclass (values :class name))
+        (define-condition (values :condition name))
+        (deftype (values :type name))
+        (defmethod (values :method name))
+        (defpackage (values :package name))))))
+
+(defun ll-string (ll)
+  (let ((*print-pretty* nil) (*print-case* :downcase))
+    (prin1-to-string (loop for x in ll
+                           for prev = nil then cur
+                           for cur = x
+                           unless (or (eq x '&environment) (eq prev '&environment)) collect x))))
+
+(defun method-specializers (form)
+  "Qualifiers and specializer classes of a DEFMETHOD form, or :unknown."
+  (let* ((rest (cddr form))
+         (qualifiers (loop while (and rest (atom (car rest))) collect (pop rest)))
+         (ll (car rest)))
+    (block nil
+      (values qualifiers
+              (loop for arg in ll
+                    until (member arg lambda-list-keywords)
+                    collect (if (and (consp arg) (consp (cdr arg)))
+                                (let ((spec (second arg)))
+                                  (if (symbolp spec) (or (find-class spec nil) (return :unknown)) (return :unknown)))
+                                (find-class t)))))))
+
+(defun present-in-image (kind name form)
+  (ignore-errors
+   (ecase kind
+     (:function (and (fboundp name) (not (and (symbolp name) (macro-function name)))))
+     (:macro (and (symbolp name) (macro-function name) t))
+     (:generic-function (and (fboundp name) (typep (fdefinition name) 'generic-function)))
+     (:variable (eq (sb-int:info :variable :kind name) :special))
+     (:constant (eq (sb-int:info :variable :kind name) :constant))
+     (:structure (or (and (sb-kernel:find-defstruct-description name nil) t)
+                     ;; (:type list) and (:type vector) structs leave no description,
+                     ;; only their functions.
+                     (let ((ctor (find-symbol (format nil "MAKE-~A" (symbol-name name)) (symbol-package name))))
+                       (and ctor (fboundp ctor)))))
+     ((:class :condition) (and (find-class name nil) t))
+     (:type (or (eq (sb-int:info :type :kind name) :defined) (find-class name nil)))
+     (:package (and (find-package name) t))
+     (:method (and (fboundp name)
+                   (typep (fdefinition name) 'generic-function)
+                   (multiple-value-bind (qualifiers specs) (method-specializers form)
+                     (or (eq specs :unknown)
+                         (find-method (fdefinition name) qualifiers specs nil))))))))
+
+(defun shape-mismatch (kind name form)
+  "A sentence saying how the loaded definition's shape differs, or NIL."
+  (ignore-errors
+   (case kind
+     ((:function :macro)
+      (let ((loaded (sb-introspect:function-lambda-list name)) (here (third form)))
+        (unless (string-equal (ll-string loaded) (ll-string here))
+          (format nil "the loaded one takes ~A, this one takes ~A" (ll-string loaded) (ll-string here)))))
+     (:generic-function
+      (let ((loaded (sb-mop:generic-function-lambda-list (fdefinition name))) (here (third form)))
+        (unless (string-equal (ll-string loaded) (ll-string here))
+          (format nil "the loaded one takes ~A, this one takes ~A" (ll-string loaded) (ll-string here)))))
+     (:structure
+      (unless (sb-kernel:find-defstruct-description name nil) (return-from shape-mismatch nil))
+      (let ((loaded (mapcar (lambda (d) (symbol-name (sb-kernel:dsd-name d)))
+                            (sb-kernel:dd-slots (sb-kernel:find-defstruct-description name))))
+            (here (mapcar (lambda (sl) (symbol-name (if (consp sl) (car sl) sl)))
+                          (remove-if #'stringp (cddr form)))))
+        (unless (equal loaded here)
+          (format nil "the loaded one has slots ~(~{~A~^ ~}~), this one has ~(~{~A~^ ~}~)" loaded here))))
+     ((:class :condition)
+      (let ((loaded (mapcar (lambda (sd) (symbol-name (sb-mop:slot-definition-name sd)))
+                            (sb-mop:class-direct-slots (find-class name))))
+            (here (mapcar (lambda (sl) (symbol-name (if (consp sl) (car sl) sl))) (fourth form))))
+        (unless (equal loaded here)
+          (format nil "the loaded one has slots ~(~{~A~^ ~}~), this one has ~(~{~A~^ ~}~)" loaded here)))))))
+
+(defun introspect-type (kind)
+  (case kind
+    ((:function :macro :generic-function :variable :constant :structure :class :condition :type :method) kind)))
+
+(defun definition-source (kind name)
+  (let ((type (introspect-type kind)))
+    (when type
+      (first (ignore-errors (sb-introspect:find-definition-sources-by-name name type))))))
+
+(defun same-file-p (a b)
+  (and a b
+       (let ((ta (ignore-errors (probe-file a))) (tb (ignore-errors (probe-file b))))
+         (if (and ta tb) (equal (namestring ta) (namestring tb)) (equal (namestring a) (namestring b))))))
+
+(defun read-forms-by-key (text package)
+  "Alist ((kind . name-string) . form) for the definitions in TEXT."
+  (let ((map (make-hash-table :test 'eq)) (out '()))
+    (multiple-value-bind (tls diags scratch) (read-toplevel-forms text package map)
+      (declare (ignore diags))
+      (dolist (tl tls)
+        (multiple-value-bind (kind name) (definition-key (tl-form tl))
+          (when kind
+            (push (cons (cons kind (let ((*package* (tl-scratch tl))) (prin1-to-string name)))
+                        (tl-form tl))
+                  out))))
+      (values (nreverse out) scratch))))
+
+(defvar *loaded-snapshots* (make-hash-table :test 'equal)
+  "file namestring -> (write-date . forms-by-key), read while the file on disk was the
+one the image had loaded, so edits saved later can still be compared against it.")
+
+(defun sync-status (text package-name &key file buffer)
+  "One entry (start end status message) per top-level definition in TEXT whose state
+in the image could be determined."
+  (sb-thread:with-recursive-lock (*lock*)
+    (let* ((map (make-hash-table :test 'eq))
+           (*holes* (make-hash-table)) (*hole-counter* 0) (*read-evals* '()) (*text* text)
+           (initial (guess-package package-name))
+           (file-date (and file (ignore-errors (file-write-date file))))
+           (disk nil) (disk-read nil) (scratch-all '())
+           (loaded-date-known nil) (loaded-date-value nil)
+           (out '()))
+      (unwind-protect
+           (multiple-value-bind (tls read-diags scratch) (read-toplevel-forms text initial map)
+             (declare (ignore read-diags))
+             (setf scratch-all scratch)
+             (labels ((disk-forms ()
+                        (unless disk-read
+                          (setf disk-read t)
+                          (let ((dtext (ignore-errors
+                                        (with-open-file (s file)
+                                          (let ((str (make-string (file-length s))))
+                                            (subseq str 0 (read-sequence str s)))))))
+                            (when dtext
+                              (multiple-value-bind (forms sc) (read-forms-by-key dtext initial)
+                                (setf disk forms scratch-all (append sc scratch-all))
+                                (setf (gethash (namestring file) *loaded-snapshots*) (cons file-date forms))))))
+                        disk)
+                      (snapshot-forms (date)
+                        (let ((e (gethash (namestring file) *loaded-snapshots*)))
+                          (and e (eql (car e) date) (cdr e))))
+                      (loaded-date ()
+                        ;; Variables and structs record no date; use the newest date
+                        ;; recorded for anything else defined from this file.
+                        (if loaded-date-known loaded-date-value
+                            (setf loaded-date-known t loaded-date-value (compute-loaded-date))))
+                      (compute-loaded-date ()
+                        (let ((best nil))
+                          (dolist (tl tls best)
+                            (multiple-value-bind (kind name) (definition-key (tl-form tl))
+                              (when (member kind '(:function :macro :generic-function))
+                                (let ((src (ignore-errors (definition-source kind name))))
+                                  (when (and src (sb-introspect:definition-source-pathname src)
+                                             ;; C-c C-c'd definitions carry the compile time, not the file's
+                                             (not (getf (sb-introspect:definition-source-plist src) :emacs-string))
+                                             (same-file-p (sb-introspect:definition-source-pathname src) file))
+                                    (let ((d (sb-introspect:definition-source-file-write-date src)))
+                                      (when (and d (or (null best) (> d best))) (setf best d))))))))))
+                      (emit (tl status fmt &rest args)
+                        (push (list (tl-start tl) (tl-end tl) status (apply #'format nil fmt args)) out)))
+               (dolist (tl tls)
+                 (let ((*package* (tl-scratch tl)) (form (tl-form tl)))
+                   (multiple-value-bind (kind name) (definition-key form)
+                     (when kind
+                       (let* ((pname (let ((*print-case* :downcase)) (prin1-to-string name)))
+                              (shape (and (present-in-image kind name form) (shape-mismatch kind name form))))
+                         (cond
+                           ((not (present-in-image kind name form))
+                            (emit tl :missing "Not loaded: ~A isn't defined in your Lisp yet" pname))
+                           ((member kind '(:package :method))
+                            (emit tl :synced "Loaded"))
+                           (t
+                            (let* ((src (definition-source kind name))
+                                   (plist (and src (sb-introspect:definition-source-plist src)))
+                                   (origin (or (getf plist :emacs-filename)
+                                               (and src (sb-introspect:definition-source-pathname src)
+                                                    (namestring (sb-introspect:definition-source-pathname src)))))
+                                   (compiled-string (getf plist :emacs-string))
+                                   (src-date (or (and src (sb-introspect:definition-source-file-write-date src))
+                                                 (and origin file (same-file-p origin file) (loaded-date)))))
+                              (cond
+                                ((and src (null origin))
+                                 (emit tl :elsewhere "The loaded ~A was evaluated directly (REPL or C-M-x), not compiled from this file~@[; ~A~]" pname shape))
+                                ((and origin file (not (same-file-p origin file))
+                                      (not (equal (getf plist :emacs-buffer) buffer)))
+                                 (emit tl :elsewhere "The loaded ~A comes from ~A~@[; ~A~]" pname (file-namestring origin) shape))
+                                (compiled-string
+                                 (let ((then (ignore-errors
+                                              (let ((*readtable* (make-source-readtable (make-hash-table :test 'eq)))
+                                                    (*read-eval* nil))
+                                                (read-from-string compiled-string)))))
+                                   (if (and then (same-form-p then form))
+                                       (emit tl :synced "Compiled from this text")
+                                       (emit tl :edited "Edited since you compiled it~@[; ~A~]" shape))))
+                                ((and src-date file-date (> file-date src-date) (snapshot-forms src-date))
+                                 ;; Saved since loading, but we saw the loaded version earlier.
+                                 (let ((then (cdr (assoc (cons kind (prin1-to-string name)) (snapshot-forms src-date) :test #'equal))))
+                                   (cond ((null then) (emit tl :edited "Not in the loaded version of this file"))
+                                         ((same-form-p then form) (emit tl :synced "Loaded from this text"))
+                                         (t (emit tl :edited "Edited since the file was loaded~@[; ~A~]" shape)))))
+                                ((and src-date file-date (> file-date src-date))
+                                 (emit tl :file-saved "The file was saved after this was loaded~@[; ~A~]" shape))
+                                ((and src-date file-date (= file-date src-date))
+                                 (let ((then (cdr (assoc (cons kind (prin1-to-string name)) (disk-forms) :test #'equal))))
+                                   (cond ((null then) (emit tl :edited "Not in the loaded version of this file"))
+                                         ((same-form-p then form) (emit tl :synced "Loaded from this text"))
+                                         (t (emit tl :edited "Edited since the file was loaded~@[; ~A~]" shape)))))
+                                (shape (emit tl :edited "Out of sync: ~A" shape)))))))))))))
+        (dolist (e scratch-all) (ignore-errors (delete-package (cdr e)))))
+      (nreverse out))))
