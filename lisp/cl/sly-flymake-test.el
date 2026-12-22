@@ -1,5 +1,12 @@
 ;;; sly-flymake-test.el --- Tests for sly-flymake and sly-sync-marks  -*- lexical-binding: t; -*-
 
+;; Author: Gavin Jaeger-Freeborn
+;; Version: 0.1
+;; Package-Requires: ((emacs "29.1"))
+;; Keywords: languages, lisp, tools
+
+;;; Commentary:
+
 ;; Most tests stub the connection: `sly-dispatch-event' is replaced by a
 ;; function that records each request, and the test answers it by calling
 ;; the recorded continuation with (:ok ...) or (:abort ...), as SLY would.
@@ -9,6 +16,8 @@
 ;;
 ;; Run:
 ;;   emacsclient --eval '(progn (load "/path/to/sly-flymake-test.el") (ert-run-tests-batch "^sly-flymake-test"))'
+
+;;; Code:
 
 (require 'ert)
 (require 'cl-lib)
@@ -21,11 +30,21 @@
 (defvar sly-flymake-test--requests nil
   "Requests sent, newest first: (FORM PACKAGE THREAD CONTINUATION).")
 
+(defmacro sly-flymake-test--no-prompts (&rest body)
+  "Run BODY with every minibuffer prompt turned into an error."
+  (declare (indent 0))
+  `(cl-letf (,@(mapcar (lambda (f) `((symbol-function ',f)
+                                     (lambda (&rest _) (error "Unexpected prompt: %s" ',f))))
+                       '(completing-read yes-or-no-p y-or-n-p read-string
+                         read-from-minibuffer sly-read-symbol-name)))
+     ,@body))
+
 (defmacro sly-flymake-test--with-fake-lisp (&rest body)
   "Run BODY as if connected to a Lisp that answers only when told to."
   (declare (indent 0))
   `(let ((sly-flymake-test--requests nil)
          (sly-flymake-timeout nil))
+     (sly-flymake-test--no-prompts
      (cl-letf (((symbol-function 'sly-flymake--backend) (lambda () 'sly))
                ((symbol-function 'sly-current-package) (lambda () nil))
                ((symbol-function 'sly-dispatch-event)
@@ -34,7 +53,7 @@
                     (`(:emacs-rex ,form ,package ,thread ,k)
                      (push (list form package thread k) sly-flymake-test--requests))
                     (_ (error "Unexpected event %S" event))))))
-       ,@body)))
+       ,@body))))
 
 (defun sly-flymake-test--answer (reply &optional request)
   "Answer REQUEST (default: the newest) with REPLY, e.g. (:ok VALUE)."
@@ -46,8 +65,9 @@
      (insert ,text)
      (setq-local sly-flymake-mode t)  ; for the hooks that look for the mode
      ;; A temp buffer has no file, so Emacs 30+ would call it untrusted.
-     (cl-letf (((symbol-function 'trusted-content-p) (lambda () t)))
-       ,@body)))
+     (sly-flymake-test--no-prompts
+       (cl-letf (((symbol-function 'trusted-content-p) (lambda () t)))
+         ,@body))))
 
 (defun sly-flymake-test--reporter ()
   "A pair (REPORT-FN . GET-CALLS): GET-CALLS returns the calls made to REPORT-FN."
@@ -360,6 +380,560 @@ WRAPPER, a format string with one ~A, wraps the printed form."
                  (cl:serious-condition (cl-user::e)
                    (cl:list :failed (cl:princ-to-string cl-user::e)))))))
       (should (string-match-p "stack" (downcase (plist-get r :failed)))))))
+
+;;;; Inlay hints (sly-sync-marks display)
+
+(defun sly-flymake-test--hints ()
+  "All sync hint overlays in the current buffer."
+  (cl-remove-if-not (lambda (o) (overlay-get o 'sly-hint-kind))
+                    (overlays-in (point-min) (point-max))))
+
+(defun sly-flymake-test--form-ov ()
+  (car sly-sync-marks--overlays))
+
+(defun sly-flymake-test--header (text)
+  "Text of the header of the definition at the start of TEXT."
+  (sly-flymake-test--in-lisp-buffer text
+    (lisp-mode)
+    (buffer-substring 1 (sly-sync-marks--header-end 1))))
+
+(ert-deftest sly-flymake-test-sync-hint-header-end ()
+  (should (equal (sly-flymake-test--header "(defun foo (a b) body)") "(defun foo (a b)"))
+  (should (equal (sly-flymake-test--header "(defmethod foo :around ((x c) y) body)")
+                 "(defmethod foo :around ((x c) y)"))
+  (should (equal (sly-flymake-test--header "(defmethod foo ((x c)) body)")
+                 "(defmethod foo ((x c))"))
+  (should (equal (sly-flymake-test--header "(defun foo\n    (a\n     b)\n  body)")
+                 "(defun foo\n    (a\n     b)"))
+  (should (equal (sly-flymake-test--header "(defclass c (base) ((s :initarg :s)))")
+                 "(defclass c (base)"))
+  (should (equal (sly-flymake-test--header "(defvar *x* 1 \"doc\")") "(defvar *x*"))
+  (should (equal (sly-flymake-test--header "(cl:defun foo (a) a)") "(cl:defun foo (a)"))
+  (should (equal (sly-flymake-test--header "(defun\n)") "(defun")))
+
+(ert-deftest sly-flymake-test-sync-hint-inline ()
+  (sly-flymake-test--in-lisp-buffer "(defun foo (a b) body)"
+    (lisp-mode)
+    (let ((sly-sync-marks-style 'inline) (sly-sync-marks-show-synced nil))
+      (sly-sync-marks--draw '((0 22 :edited "args changed" "edited · args")))
+      (let* ((ov (sly-flymake-test--form-ov))
+             (hint (overlay-get ov 'sly-sync-hint))
+             (str (overlay-get hint 'after-string)))
+        (should hint)
+        (should (eq (overlay-get hint 'sly-hint-kind) 'sync))
+        (should (string-match-p "◦ edited · args" str))
+        (should (eq (get-text-property (1- (length str)) 'face str) 'sly-sync-marks-hint))
+        (should (= (overlay-end hint) (sly-sync-marks--header-end 1)))
+        (should (equal (overlay-get ov 'sly-sync-label) "edited · args"))
+        (should (equal (overlay-get ov 'help-echo) "args changed")))
+      ;; synced: no hint
+      (sly-sync-marks--draw '((0 22 :synced "in sync" "synced")))
+      (should-not (sly-flymake-test--hints))
+      (should-not (overlay-get (sly-flymake-test--form-ov) 'sly-sync-hint))
+      ;; show-synced
+      (let ((sly-sync-marks-show-synced t))
+        (sly-sync-marks--draw '((0 22 :synced "in sync" "synced")))
+        (should (string-match-p
+                 "◦ synced"
+                 (overlay-get (overlay-get (sly-flymake-test--form-ov) 'sly-sync-hint)
+                              'after-string)))))))
+
+(ert-deftest sly-flymake-test-sync-hint-fallback-label ()
+  (sly-flymake-test--in-lisp-buffer "(defun foo (a b) body)"
+    (lisp-mode)
+    (let ((sly-sync-marks-style 'inline))
+      (sly-sync-marks--draw '((0 22 :missing "not there")))
+      (should (string-match-p
+               "◦ not loaded"
+               (overlay-get (overlay-get (sly-flymake-test--form-ov) 'sly-sync-hint)
+                            'after-string))))))
+
+(ert-deftest sly-flymake-test-sync-hint-above ()
+  (sly-flymake-test--in-lisp-buffer "(progn)\n  (defun foo (a) body)"
+    (lisp-mode)
+    (let ((sly-sync-marks-style 'above))
+      (sly-sync-marks--draw '((10 28 :edited "m" "edited")))
+      (let* ((hint (overlay-get (sly-flymake-test--form-ov) 'sly-sync-hint))
+             (str (overlay-get hint 'before-string)))
+        (should hint)
+        (should (= (overlay-start hint) (overlay-end hint)))
+        (should (= (overlay-start hint) 9)) ; bol of line 2
+        (should (string-prefix-p "  " str))
+        (should (string-suffix-p "\n" str))
+        (should (string-match-p "◦ edited" str))))))
+
+(ert-deftest sly-flymake-test-sync-hint-fringe ()
+  (dolist (side '(left-fringe right-fringe))
+    (sly-flymake-test--in-lisp-buffer "(defun foo (a) body)"
+      (lisp-mode)
+      (let ((sly-sync-marks-style side))
+        (sly-sync-marks--draw '((0 20 :edited "m" "edited")))
+        (let* ((ov (sly-flymake-test--form-ov))
+               (bs (overlay-get ov 'before-string)))
+          (should-not (overlay-get ov 'sly-sync-hint))
+          (should-not (sly-flymake-test--hints))
+          (should (eq (car (get-text-property 0 'display bs)) side))
+          (should (eq (nth 2 (get-text-property 0 'display bs)) 'sly-sync-marks-stale)))
+        ;; synced forms are marked green too
+        (sly-sync-marks--draw '((0 20 :synced "m" "synced")))
+        (let ((bs (overlay-get (sly-flymake-test--form-ov) 'before-string)))
+          (should (eq (car (get-text-property 0 'display bs)) side))
+          (should (eq (nth 2 (get-text-property 0 'display bs)) 'sly-sync-marks-synced)))))))
+
+(ert-deftest sly-flymake-test-sync-hint-inline-column ()
+  (sly-flymake-test--in-lisp-buffer "(defun foo (a) body)\n(defun a-very-long-name-indeed (a b c d) body)"
+    (lisp-mode)
+    (let ((sly-sync-marks-style 'inline) (sly-sync-marks-inline-column 40))
+      (sly-sync-marks--draw '((0 20 :edited "m" "edited")))
+      (let ((s (overlay-get (overlay-get (sly-flymake-test--form-ov) 'sly-sync-hint)
+                            'after-string)))
+        (should (equal (get-text-property 0 'display s) '(space :align-to 40))))
+      (let ((sly-sync-marks-inline-column 10))
+        (sly-sync-marks--draw '((0 20 :edited "m" "edited")))
+        (let ((s (overlay-get (overlay-get (sly-flymake-test--form-ov) 'sly-sync-hint)
+                              'after-string)))
+          (should (equal (substring-no-properties s 0 1) " "))
+          (should-not (get-text-property 0 'display s)))))))
+
+(ert-deftest sly-flymake-test-sync-hint-edit-synced-form ()
+  (sly-flymake-test--in-lisp-buffer "(defun foo (a) body)"
+    (lisp-mode)
+    (let ((sly-sync-marks-style 'inline) (sly-sync-marks-show-synced nil))
+      (sly-sync-marks--draw '((0 20 :synced "m" "synced")))
+      (should-not (sly-flymake-test--hints))
+      (goto-char 18)
+      (insert "x")
+      (let ((ov (sly-flymake-test--form-ov)))
+        (should (eq (overlay-get ov 'sly-sync-status) :edited))
+        (should (equal (overlay-get ov 'sly-sync-label) "edited"))
+        (should (overlay-get ov 'sly-sync-hint))
+        (should (= (length (sly-flymake-test--hints)) 1))))))
+
+(ert-deftest sly-flymake-test-sync-hint-clear ()
+  (sly-flymake-test--in-lisp-buffer "(defun foo (a) body)\n(defun bar (b) body)"
+    (lisp-mode)
+    (let ((sly-sync-marks-style 'inline))
+      (sly-sync-marks--draw '((0 20 :edited "m" "edited") (21 41 :missing "m" "not loaded")))
+      (should (= (length (sly-flymake-test--hints)) 2))
+      (sly-sync-marks--clear)
+      (should-not (sly-flymake-test--hints))
+      (should-not (cl-remove-if-not (lambda (o) (overlay-get o 'sly-sync-marks))
+                                    (overlays-in (point-min) (point-max)))))))
+
+(ert-deftest sly-flymake-test-sync-hint-redraw-all-switches-style ()
+  (sly-flymake-test--in-lisp-buffer "(defun foo (a) body)"
+    (lisp-mode)
+    (setq-local sly-sync-marks-mode t)
+    (let ((sly-sync-marks-style 'inline))
+      (sly-sync-marks--draw '((0 20 :edited "m" "edited")))
+      (should (= (length (sly-flymake-test--hints)) 1))
+      (setq sly-sync-marks-style 'left-fringe)
+      (sly-sync-marks--redraw-all)
+      (let ((ov (sly-flymake-test--form-ov)))
+        (should-not (sly-flymake-test--hints))
+        (should-not (overlay-get ov 'sly-sync-hint))
+        (should (eq (car (get-text-property 0 'display (overlay-get ov 'before-string)))
+                    'left-fringe)))
+      (setq sly-sync-marks-style 'above)
+      (sly-sync-marks--redraw-all)
+      (let ((ov (sly-flymake-test--form-ov)))
+        (should (= (length (sly-flymake-test--hints)) 1))
+        (should-not (overlay-get ov 'before-string))
+        (should (overlay-get (overlay-get ov 'sly-sync-hint) 'before-string)))
+      (setq sly-sync-marks-style 'inline)
+      (sly-sync-marks--redraw-all)
+      (should (overlay-get (overlay-get (sly-flymake-test--form-ov) 'sly-sync-hint)
+                           'after-string)))))
+
+(ert-deftest sly-flymake-test-sync-hint-sbcl-label ()
+  (sly-flymake-test--with-sbcl
+    (let* ((text "(defun slyfly-never-defined-xyz (x) x)")
+           (r (sly-flymake-test--run-in-sbcl
+               (sly-flymake--remote-call "SYNC-STATUS" text "CL-USER" :file nil :buffer "x")))
+           (e (car r)))
+      (should (= (length e) 5))
+      (should (equal (nth 4 e) "not loaded")))))
+
+;;;; Actions on a definition (sly-sync-marks-act and friends)
+
+(defmacro sly-flymake-test--with-marks (text entries &rest body)
+  "Run BODY in a Lisp buffer with TEXT, sync mode flag on and ENTRIES drawn.
+Hidden marks are reset."
+  (declare (indent 2))
+  `(sly-flymake-test--in-lisp-buffer ,text
+     (lisp-mode)
+     (setq-local sly-sync-marks-mode t)
+     (setq-local sly-sync-marks--hidden nil)
+     (let ((sly-sync-marks-style 'inline) (sly-sync-marks-show-synced nil))
+       (sly-sync-marks--draw ,entries)
+       ;; Mode setup may have asked the (fake) Lisp for something; forget it.
+       (setq sly-flymake-test--requests nil)
+       ,@body)))
+
+(defun sly-flymake-test--labels (ov)
+  (mapcar #'car (sly-sync-marks--actions-for ov)))
+
+(ert-deftest sly-flymake-test-sync-act-form-head ()
+  (sly-flymake-test--in-lisp-buffer
+      "(defun f (x) x)\n(defmethod g :around ((a c) b) 1)\n(defclass c (base) ((s)))\n(defvar *v* 1)\n(defstruct (point (:conc-name p-)) x y)"
+    (lisp-mode)
+    (let ((starts (progn (goto-char (point-min))
+                         (cl-loop while (re-search-forward "^(" nil t)
+                                  collect (match-beginning 0)))))
+      (cl-flet ((head (i) (sly-sync-marks--form-head (nth i starts)))
+                (txt (h n) (buffer-substring-no-properties (nth n h) (nth (1+ n) h))))
+        (let ((h (head 0)))
+          (should (equal (car h) "defun"))
+          (should (equal (buffer-substring-no-properties (nth 1 h) (nth 2 h)) "f"))
+          (should (equal (buffer-substring-no-properties 1 (nth 3 h)) "(defun f (x)")))
+        (let ((h (head 1)))
+          (should (equal (car h) "defmethod"))
+          (should (equal (buffer-substring-no-properties (nth 1 h) (nth 2 h)) "g"))
+          (should (string-suffix-p ":around ((a c) b)"
+                                   (buffer-substring-no-properties (nth 1 h) (nth 3 h)))))
+        (let ((h (head 2)))
+          (should (equal (car h) "defclass"))
+          (should (equal (buffer-substring-no-properties (nth 1 h) (nth 2 h)) "c")))
+        (let ((h (head 3)))
+          (should (equal (car h) "defvar"))
+          (should (equal (buffer-substring-no-properties (nth 1 h) (nth 3 h)) "*v*")))
+        (let ((h (head 4)))
+          (should (equal (car h) "defstruct"))
+          (should (equal (buffer-substring-no-properties (nth 1 h) (nth 2 h))
+                         "(point (:conc-name p-))")))
+        (should-not (sly-sync-marks--form-head (point-max)))))))
+
+(ert-deftest sly-flymake-test-sync-act-ov-name-and-key ()
+  (sly-flymake-test--with-marks "(defstruct (point (:conc-name p-)) x y)\n(cl:defun foo (a) a)"
+      '((0 39 :edited "m" "edited") (40 59 :edited "m" "edited"))
+    (let ((ovs (sort (copy-sequence sly-sync-marks--overlays)
+                     (lambda (a b) (< (overlay-start a) (overlay-start b))))))
+      (should (equal (sly-sync-marks--ov-name (car ovs)) "point"))
+      (should (equal (sly-sync-marks--ov-op (car ovs)) "defstruct"))
+      (should (equal (sly-sync-marks--ov-key (car ovs)) '("defstruct" . "point")))
+      (should (equal (sly-sync-marks--ov-key (cadr ovs)) '("defun" . "foo"))))))
+
+(ert-deftest sly-flymake-test-sync-act-actions-for ()
+  (sly-flymake-test--with-marks "(defun f (x) x)\n(defun g (x) x)\n(defvar *v* 1)\n(defmacro m (a) a)"
+      '((0 15 :missing "m" "not loaded") (16 31 :synced "m" "synced")
+        (32 46 :edited "m" "edited") (47 65 :edited "m" "edited"))
+    (let* ((ovs (sort (copy-sequence sly-sync-marks--overlays)
+                      (lambda (a b) (< (overlay-start a) (overlay-start b)))))
+           (missing (nth 0 ovs)) (synced (nth 1 ovs)) (var (nth 2 ovs)) (mac (nth 3 ovs))
+           (l (sly-flymake-test--labels missing)))
+      ;; missing defun
+      (dolist (x '("Compile" "Step next call" "Hide this mark" "Trace (dialog)" "Who calls"))
+        (should (member x l)))
+      (dolist (x '("Diff with loaded version" "Describe" "Undefine" "Toggle break on next call"
+                   "Disassemble"))
+        (should-not (member x l)))
+      ;; synced defun: no Compile, but loaded actions
+      (let ((l (sly-flymake-test--labels synced)))
+        (should-not (member "Compile" l))
+        (dolist (x '("Describe" "Undefine" "Toggle break on next call" "Disassemble"))
+          (should (member x l)))
+        (should-not (member "Diff with loaded version" l)))
+      ;; elsewhere
+      (overlay-put synced 'sly-sync-status :elsewhere)
+      (let ((l (sly-flymake-test--labels synced)))
+        (should (member "Go to loaded definition" l))
+        (should (member "Diff with loaded version" l))
+        (should (member "Compile" l)))
+      ;; defvar
+      (let ((l (sly-flymake-test--labels var)))
+        (should-not (member "Trace (dialog)" l))
+        (should-not (member "Who calls" l))
+        (should-not (member "Step next call" l))
+        (should (member "Describe" l)))
+      ;; defmacro
+      (let ((l (sly-flymake-test--labels mac)))
+        (should (member "Who calls" l))
+        (should (member "Trace (dialog)" l))
+        (should-not (member "Step next call" l))))))
+
+(ert-deftest sly-flymake-test-sync-act-hide ()
+  (sly-flymake-test--with-marks "(defun f (x) x)" '((0 15 :edited "m" "edited"))
+    (should (= (length (sly-flymake-test--hints)) 1))
+    (sly-sync-marks-action-hide (sly-flymake-test--form-ov))
+    (should-not (sly-flymake-test--hints))
+    (should (equal sly-sync-marks--hidden '(("defun" . "f"))))
+    ;; survives a redraw
+    (sly-sync-marks--draw '((0 15 :edited "m" "edited")))
+    (should-not (sly-flymake-test--hints))
+    ;; also in the fringe styles
+    (let ((sly-sync-marks-style 'left-fringe))
+      (sly-sync-marks--draw '((0 15 :edited "m" "edited")))
+      (should-not (overlay-get (sly-flymake-test--form-ov) 'before-string)))
+    (sly-sync-marks--draw '((0 15 :edited "m" "edited")))
+    (sly-sync-marks-unhide-all)
+    (should-not sly-sync-marks--hidden)
+    (should (= (length (sly-flymake-test--hints)) 1))
+    ;; C-u M-RET
+    (sly-sync-marks-action-hide (sly-flymake-test--form-ov))
+    (should-not (sly-flymake-test--hints))
+    (sly-sync-marks-act '(4))
+    (should (= (length (sly-flymake-test--hints)) 1))))
+
+(defun sly-flymake-test--bound-p (map key)
+  "Non-nil if KEY (a key description) is bound to a command in MAP."
+  (let ((b (lookup-key map (kbd key))))
+    (and b (not (numberp b)))))
+
+(ert-deftest sly-flymake-test-sync-act-keymap ()
+  (should (eq (lookup-key sly-sync-marks-mode-map (kbd "M-RET")) #'sly-sync-marks-act))
+  (should-not (sly-flymake-test--bound-p sly-sync-marks-mode-map "C-c C-s"))
+  (should-not (sly-flymake-test--bound-p sly-sync-marks-mode-map "C-c M-k"))
+  (should-not (sly-flymake-test--bound-p sly-sync-marks-mode-map "C-c C-]"))
+  (should-not (sly-flymake-test--bound-p sly-flymake-mode-map "C-c C-h"))
+  (should-not (sly-flymake-test--bound-p sly-flymake-mode-map "C-c C-n")))
+
+(ert-deftest sly-flymake-test-sync-act-hint-props ()
+  (sly-flymake-test--with-marks "(defun f (x) x)" '((0 15 :edited "m" "edited"))
+    (let* ((ov (sly-flymake-test--form-ov))
+           (str (overlay-get (overlay-get ov 'sly-sync-hint) 'after-string))
+           (i (string-match "◦" str)))
+      (should (eq (get-text-property i 'keymap str) sly-sync-marks-hint-map))
+      (should (eq (get-text-property i 'sly-sync-ov str) ov))
+      (should (get-text-property i 'mouse-face str))
+      (should (eq (lookup-key sly-sync-marks-hint-map [mouse-1]) #'sly-sync-marks-act-at-click)))))
+
+(defun sly-flymake-test--click (pos)
+  (list 'down-mouse-3 (list (selected-window) pos '(0 . 0) 0)))
+
+(ert-deftest sly-flymake-test-sync-act-context-menu ()
+  (sly-flymake-test--with-marks "(defun f (x) x)\n;; outside\n" '((0 15 :edited "m" "edited"))
+    (let ((menu (sly-sync-marks-context-menu (make-sparse-keymap) (sly-flymake-test--click 5))))
+      (should (lookup-key menu [sly-sync-marks]))
+      (should (lookup-key menu [sly-sync-marks sly-sync-Compile])))
+    (let ((menu (sly-sync-marks-context-menu (make-sparse-keymap) (sly-flymake-test--click 20))))
+      (should-not (lookup-key menu [sly-sync-marks]))
+      (should (equal menu (make-sparse-keymap))))
+    (should (memq #'sly-sync-marks-context-menu
+                  (let ((context-menu-functions nil))
+                    (add-hook 'context-menu-functions #'sly-sync-marks-context-menu 20 t)
+                    context-menu-functions)))))
+
+(ert-deftest sly-flymake-test-sync-act-embark-target ()
+  (sly-flymake-test--with-marks "(defun f (x)\n  (body 1))" '((0 24 :edited "m" "edited"))
+    (goto-char 8)                       ; on the name
+    (let ((tg (sly-sync-marks-embark-target)))
+      (should (eq (car tg) 'sly-sync-form))
+      (should (equal (nth 1 tg) "f"))
+      (should (= (nth 2 tg) 1))
+      (should (= (cdr (cdr (cdr tg))) 25)))
+    (goto-char 13)                      ; end of header
+    (should (sly-sync-marks-embark-target))
+    (goto-char 18)                      ; in body
+    (should-not (sly-sync-marks-embark-target))
+    (let ((sly-sync-marks-mode nil))
+      (goto-char 8)
+      (should-not (sly-sync-marks-embark-target))))
+  (should (eq (lookup-key sly-sync-marks-embark-map "c") #'sly-sync-marks-action-compile))
+  (when (featurep 'embark)
+    (should (memq #'sly-sync-marks-embark-target embark-target-finders))
+    (should (eq (cdr (assq 'sly-sync-form embark-keymap-alist)) 'sly-sync-marks-embark-map))))
+
+(ert-deftest sly-flymake-test-sync-act-choose ()
+  (sly-flymake-test--with-marks "(defun f (x) x)" '((0 15 :edited "m" "edited"))
+    (let (prompt coll)
+      (cl-letf (((symbol-function 'completing-read)
+                 (lambda (p c &rest _) (setq prompt p coll c) "Hide this mark")))
+        (sly-sync-marks--choose (sly-flymake-test--form-ov)))
+      (should (string-match-p "f (edited)" prompt))
+      (should (member "Compile" coll))
+      (should-not (sly-flymake-test--hints)))
+    ;; M-RET path goes through form-at-point
+    (sly-sync-marks-unhide-all)
+    (goto-char 10)
+    (let (chosen)
+      (cl-letf (((symbol-function 'sly-sync-marks--choose) (lambda (ov) (setq chosen ov))))
+        (sly-sync-marks-act))
+      (should (eq chosen (sly-flymake-test--form-ov))))
+    (goto-char (point-max))
+    (insert "\n;; x")
+    ;; Point after the form still finds it (beginning-of-defun); never prompt in a test.
+    (cl-letf (((symbol-function 'sly-sync-marks--choose) #'ignore))
+      (sly-sync-marks-act))
+    (erase-buffer)
+    (insert ";; no form")
+    (should-error (sly-sync-marks-act) :type 'user-error)))
+
+(ert-deftest sly-flymake-test-sync-act-diff ()
+  (sly-flymake-test--with-fake-lisp
+    (sly-flymake-test--with-marks "(defun f (x) (car x))" '((0 21 :edited "m" "edited"))
+      (let (args)
+        (cl-letf (((symbol-function 'diff-buffers) (lambda (&rest a) (setq args a))))
+          (sly-sync-marks-action-diff (sly-flymake-test--form-ov))
+          (should (= (length sly-flymake-test--requests) 1))
+          (let ((printed (prin1-to-string (car (car sly-flymake-test--requests)))))
+            (should (string-match-p "LOADED-SOURCE" printed)))
+          (sly-flymake-test--answer '(:ok (:text "(defun f (x) x)" :origin "compiled from b")))
+          (should args)
+          (let ((old (car args)) (new (cadr args)))
+            (unwind-protect
+                (progn
+                  (should (equal (with-current-buffer old (buffer-string)) "(defun f (x) x)\n"))
+                  (should (equal (with-current-buffer new (buffer-string)) "(defun f (x) (car x))\n"))
+                  (should (string-match-p "compiled from b" (buffer-name old))))
+              (kill-buffer old) (kill-buffer new))))))))
+
+(ert-deftest sly-flymake-test-sync-act-diff-none-and-failed ()
+  (sly-flymake-test--with-fake-lisp
+    (sly-flymake-test--with-marks "(defun f (x) x)" '((0 15 :edited "m" "edited"))
+      (let ((called nil) (msgs nil))
+        (cl-letf (((symbol-function 'diff-buffers) (lambda (&rest _) (setq called t)))
+                  ((symbol-function 'message)
+                   (lambda (f &rest a) (push (apply #'format f a) msgs))))
+          (sly-sync-marks-action-diff (sly-flymake-test--form-ov))
+          (sly-flymake-test--answer '(:ok (:none "Not loaded, so there is nothing to compare with")))
+          (should-not called)
+          (should (cl-some (lambda (m) (string-match-p "Nothing to diff with: Not loaded" m)) msgs))
+          (setq msgs nil)
+          (sly-sync-marks-action-diff (sly-flymake-test--form-ov))
+          (sly-flymake-test--answer '(:ok (:failed "boom")))
+          (should-not called)
+          (should (cl-some (lambda (m) (string-match-p "Diff: boom" m)) msgs)))))))
+
+(ert-deftest sly-flymake-test-sync-act-set-break ()
+  (sly-flymake-test--with-fake-lisp
+    (dolist (how '(:on :off :toggle))
+      (setq sly-flymake-test--requests nil)
+      (sly-sync-marks--set-break "sq" how)
+      (should (= (length sly-flymake-test--requests) 1))
+      (let ((printed (prin1-to-string (car (car sly-flymake-test--requests)))))
+        (should (string-match-p "trace" (downcase printed)))
+        (should (string-match-p ":break" printed))
+        (should (string-match-p "untrace" (downcase printed)))))
+    ;; reply is echoed
+    (let (msg)
+      (cl-letf (((symbol-function 'message) (lambda (f &rest a) (setq msg (apply #'format f a)))))
+        (sly-flymake-test--answer '(:ok "Will break on the next call to SQ")))
+      (should (equal msg "Will break on the next call to SQ")))))
+
+(ert-deftest sly-flymake-test-sync-act-step ()
+  "Compile with the debug policy, then break once compilation finishes."
+  (sly-flymake-test--with-fake-lisp
+    (sly-flymake-test--with-marks "(defun sq (x) x)" '((0 16 :missing "m" "not loaded"))
+      (let ((sly-compilation-finished-hook nil) compiled)
+        (defvar sly-compilation-policy)
+        (cl-letf (((symbol-function 'sly-compute-policy) (lambda (x) (list :pol x)))
+                  ((symbol-function 'sly-sync-marks--compile-region)
+                   (lambda (s e) (setq compiled (list s e sly-compilation-policy)))))
+          (let ((sly-compilation-policy nil))
+            (sly-sync-marks-action-step (sly-flymake-test--form-ov))))
+        (should (equal (nth 2 compiled) '(:pol (4))))
+        (should (= (length sly-compilation-finished-hook) 1))
+        (should-not sly-flymake-test--requests)
+        (run-hook-with-args 'sly-compilation-finished-hook nil)
+        (should (= (length sly-flymake-test--requests) 1))
+        ;; one-shot
+        (should-not sly-compilation-finished-hook)
+        (run-hook-with-args 'sly-compilation-finished-hook nil)
+        (should (= (length sly-flymake-test--requests) 1))))))
+
+(ert-deftest sly-flymake-test-sync-act-typed-completion-remote-forms ()
+  (with-temp-buffer
+    (insert-file-contents (expand-file-name "typed-completion.el"
+                                            (file-name-directory (locate-library "sly-flymake-test"))))
+    (should-not (search-forward "(cl:let ((f " nil t))
+    (goto-char (point-min))
+    (should-not (search-forward "(cl:lambda (s)" nil t))
+    (goto-char (point-min))
+    (should (search-forward "cl-user::f" nil t))))
+
+(ert-deftest sly-flymake-test-sync-act-sbcl-loaded-source-not-loaded ()
+  (sly-flymake-test--with-sbcl
+    (let ((r (sly-flymake-test--run-in-sbcl
+              (sly-flymake--remote-call "LOADED-SOURCE" "(defun slyfly-never-defined-q (x) x)"
+                                        "CL-USER" 0))))
+      (should (eq (car r) :none))
+      (should (string-match-p "not loaded" (downcase (cadr r)))))))
+
+(ert-deftest sly-flymake-test-sync-act-sbcl-loaded-source-from-file ()
+  (sly-flymake-test--with-sbcl
+    (let* ((dir (make-temp-file "slyfly-ls" t))
+           (path (expand-file-name "ls.lisp" dir))
+           (text "(defun slyfly-ls-f (x) (* x 2))\n"))
+      (unwind-protect
+          (progn
+            (with-temp-file path (insert text))
+            (let ((r (sly-flymake-test--run-in-sbcl
+                      (sly-flymake--remote-call "LOADED-SOURCE" text "CL-USER" 0 :file path)
+                      (format "(cl:progn (cl:load %S) ~~A)" path))))
+              (should (equal (plist-get r :text) "(defun slyfly-ls-f (x) (* x 2))"))
+              (should (equal (plist-get r :origin) "ls.lisp"))))
+        (delete-directory dir t)))))
+
+;;;; Global cleanup
+
+(defvar sly-compilation-finished-hook)
+(defvar slime-compilation-finished-hook)
+(defvar sly-connected-hook)
+(defvar slime-connected-hook)
+(defvar sly-net-process-close-hooks)
+(defvar slime-net-process-close-hooks)
+
+(defmacro sly-flymake-test--with-clean-hooks (&rest body)
+  "Run BODY with the global hooks and the sync timer empty, and no Lisp."
+  (declare (indent 0))
+  `(let ((sly-compilation-finished-hook nil)
+         (slime-compilation-finished-hook nil)
+         (sly-connected-hook nil)
+         (slime-connected-hook nil)
+         (sly-net-process-close-hooks nil)
+         (slime-net-process-close-hooks nil)
+         (sly-sync-marks--timer nil))
+     (unwind-protect
+         (cl-letf (((symbol-function 'sly-flymake--backend) (lambda () nil)))
+           ,@body)
+       (when (timerp sly-sync-marks--timer) (cancel-timer sly-sync-marks--timer)))))
+
+(defun sly-flymake-test--all-hooks ()
+  "All the global hook values, as a list."
+  (list sly-compilation-finished-hook slime-compilation-finished-hook
+        sly-connected-hook slime-connected-hook
+        sly-net-process-close-hooks slime-net-process-close-hooks))
+
+(ert-deftest sly-flymake-test-mode-off-removes-global-hooks ()
+  (sly-flymake-test--with-clean-hooks
+    (with-temp-buffer
+      (cl-letf (((symbol-function 'buffer-list) (lambda (&rest _) (list (current-buffer))))
+                ((symbol-function 'trusted-content-p) (lambda () t)))
+        (sly-flymake-mode 1)
+        (should (memq #'sly-flymake--restart-all sly-connected-hook))
+        (should (sly-flymake--mode-in-use-p))
+        (sly-flymake-mode -1)
+        (should-not (sly-flymake--mode-in-use-p))
+        (should-not (cl-some #'identity (sly-flymake-test--all-hooks)))))))
+
+(ert-deftest sly-flymake-test-mode-off-keeps-hooks-while-in-use ()
+  (sly-flymake-test--with-clean-hooks
+    (let ((a (generate-new-buffer " *slyfly-a*"))
+          (b (generate-new-buffer " *slyfly-b*")))
+      (unwind-protect
+          (cl-letf (((symbol-function 'buffer-list) (lambda (&rest _) (list a b)))
+                    ((symbol-function 'trusted-content-p) (lambda () t)))
+            (with-current-buffer a (sly-flymake-mode 1))
+            (with-current-buffer b (sly-flymake-mode 1))
+            (with-current-buffer a (sly-flymake-mode -1))
+            (should (memq #'sly-flymake--restart-all sly-connected-hook))
+            (with-current-buffer b (sly-flymake-mode -1))
+            (should-not (cl-some #'identity (sly-flymake-test--all-hooks))))
+        (kill-buffer a)
+        (kill-buffer b)))))
+
+(ert-deftest sly-flymake-test-sync-marks-mode-off-cancels-timer-and-hooks ()
+  (sly-flymake-test--with-clean-hooks
+    (with-temp-buffer
+      (cl-letf (((symbol-function 'buffer-list) (lambda (&rest _) (list (current-buffer)))))
+        (sly-sync-marks-mode 1)
+        (should (timerp sly-sync-marks--timer))
+        (should (memq #'sly-sync-marks--refresh-all sly-connected-hook))
+        (should (sly-sync-marks--mode-in-use-p))
+        (sly-sync-marks-mode -1)
+        (should-not (sly-sync-marks--mode-in-use-p))
+        (should-not sly-sync-marks--timer)
+        (should-not (cl-some #'identity (sly-flymake-test--all-hooks)))))))
 
 (provide 'sly-flymake-test)
 ;;; sly-flymake-test.el ends here

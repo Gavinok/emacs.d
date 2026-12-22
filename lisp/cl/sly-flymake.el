@@ -1,5 +1,12 @@
 ;;; sly-flymake.el --- Flymake diagnostics and typed holes over SLY  -*- lexical-binding: t; -*-
 
+;; Author: Gavin Jaeger-Freeborn
+;; Version: 0.1
+;; Package-Requires: ((emacs "29.1"))
+;; Keywords: languages, lisp, tools
+
+;;; Commentary:
+
 ;; Prototype.  Sends the whole buffer to the connected Lisp, which compiles
 ;; each top-level form with SBCL without running it (see slynk-flymake.lisp)
 ;; and returns warnings and typed holes with exact positions.
@@ -10,13 +17,17 @@
 ;;
 ;; Write `_' where an expression should go to get a typed hole: the
 ;; diagnostic says what type the spot needs and what could fill it, and
-;; `sly-flymake-fill-hole' (C-c C-h with the mode on) inserts a candidate.
+;; `sly-flymake-fill-hole' inserts a candidate.  It and `sly-flymake-next-hole'
+;; are unbound; bind them yourself, e.g.
+;;   (keymap-set sly-editing-mode-map "C-c C-h" #'sly-flymake-fill-hole)
 ;;
 ;; Nothing showing up?  M-x sly-flymake-status says why: not connected,
 ;; a check stuck or failed, the backend disabled, wrong package...  Failures
 ;; also show as an error on the first line and in M-x flymake-switch-to-log-buffer.
 ;;
 ;; Tested under SLY 1.0.43 and SLIME 2.28 on SBCL 2.6.11.
+
+;;; Code:
 
 (require 'flymake)
 (require 'cl-lib)
@@ -154,15 +165,16 @@ and the fasl is loaded; if that fails for any reason, FILE is loaded as source."
                          (cl:declare (cl:ignore cl-user::warnings-p))
                          (cl:when (cl:or (cl:null cl-user::out) cl-user::failure-p)
                            (cl:ignore-errors (cl:delete-file cl-user::fasl))
-                           (cl:error "compile-file failed")))))
+                           (cl:error "Compile-file failed")))))
                    (cl:load cl-user::fasl))
                (cl:error () (cl:load cl-user::src))))))))
 
 (defun sly-flymake--remote-call (function &rest args)
-  "A form that loads the Lisp side if needed, then calls slynk-flymake's FUNCTION
-(a string) with ARGS.  Failures come back as (:failed MESSAGE), so a failed
-call never opens the debugger: that covers errors, stack and heap exhaustion
-\(any `serious-condition'), and a Lisp other than SBCL."
+  "Return a form that loads the Lisp side if needed, then calls FUNCTION.
+FUNCTION (a string) names a function in slynk-flymake; ARGS are its arguments.
+Failures come back as (:failed MESSAGE), so a failed call never opens the
+debugger: that covers errors, stack and heap exhaustion (any
+`serious-condition'), and a Lisp other than SBCL."
   (let ((holes sly-flymake-typed-holes-file))
     `(cl:handler-case
          (cl:if (cl:not (cl:member :sbcl cl:*features*))
@@ -228,7 +240,8 @@ call never opens the debugger: that covers errors, stack and heap exhaustion
     (_ :warning)))
 
 (defun sly-flymake--make-diagnostics (buffer result &optional base)
-  "BASE is the buffer position of character 0 of the text that was checked."
+  "Make Flymake diagnostics in BUFFER from RESULT.
+BASE is the buffer position of character 0 of the text that was checked."
   (with-current-buffer buffer
     (save-restriction
       (widen)
@@ -289,7 +302,8 @@ call never opens the debugger: that covers errors, stack and heap exhaustion
                                  :error (concat "sly-flymake: " message))))))
 
 (defun sly-flymake--report-failure (report-fn message &optional pos)
-  "Tell Flymake, the log and the mode line that a check failed with MESSAGE."
+  "Tell Flymake, the log and the mode line that a check failed with MESSAGE.
+REPORT-FN is the check's report function, and POS where to put the error."
   (sly-flymake--set-state 'failed message)
   (flymake-log :error "%s" message)
   (when report-fn
@@ -298,7 +312,8 @@ call never opens the debugger: that covers errors, stack and heap exhaustion
 ;;;; Backend
 
 (defun sly-flymake-backend (report-fn &rest _args)
-  "Flymake backend that asks the connected Lisp to compile the buffer."
+  "Flymake backend that asks the connected Lisp to compile the buffer.
+Diagnostics are passed to REPORT-FN."
   (cond ((not (sly-flymake--backend))
          ;; Say so in the mode line and log, or this looks like a clean buffer.
          (sly-flymake--set-state 'disconnected)
@@ -465,6 +480,7 @@ call never opens the debugger: that covers errors, stack and heap exhaustion
      (format "Fasl directory:        %s" sly-flymake-fasl-directory)
      (format "Timeout:               %s" sly-flymake-timeout))))
 
+;;;###autoload
 (defun sly-flymake-status ()
   "Show why Flymake is or isn't showing anything in this buffer.
 Asks the Lisp too: implementation, and whether the Lisp side is loaded."
@@ -533,9 +549,20 @@ Flymake disables the backend before calling it, so nothing else would say so."
 
 (defvar sly-flymake-mode-map
   (let ((m (make-sparse-keymap)))
-    (define-key m (kbd "C-c C-h") #'sly-flymake-fill-hole)
-    (define-key m (kbd "C-c C-n") #'sly-flymake-next-hole)
     m))
+
+(defun sly-flymake--mode-in-use-p ()
+  "Non-nil if `sly-flymake-mode' is on in any buffer."
+  (cl-some (lambda (b) (buffer-local-value 'sly-flymake-mode b)) (buffer-list)))
+
+(defun sly-flymake--remove-global-hooks ()
+  "Remove the global hooks `sly-flymake-mode' adds."
+  (remove-hook 'sly-compilation-finished-hook #'sly-flymake--after-compile)
+  (remove-hook 'slime-compilation-finished-hook #'sly-flymake--after-compile)
+  (remove-hook 'sly-connected-hook #'sly-flymake--restart-all)
+  (remove-hook 'slime-connected-hook #'sly-flymake--restart-all)
+  (remove-hook 'sly-net-process-close-hooks #'sly-flymake--connection-closed)
+  (remove-hook 'slime-net-process-close-hooks #'sly-flymake--connection-closed))
 
 ;;;###autoload
 (define-minor-mode sly-flymake-mode
@@ -559,7 +586,9 @@ If nothing shows up, \\[sly-flymake-status] says why."
         (if flymake-mode (flymake-start t) (flymake-mode 1)))
     (remove-hook 'flymake-diagnostic-functions #'sly-flymake-backend t)
     (sly-flymake--finish)
-    (setq sly-flymake--pending nil)))
+    (setq sly-flymake--pending nil)
+    (unless (sly-flymake--mode-in-use-p)
+      (sly-flymake--remove-global-hooks))))
 
 (provide 'sly-flymake)
 ;;; sly-flymake.el ends here

@@ -1,5 +1,12 @@
 ;;; typed-completion.el --- type-aware completion for SLY and SLIME  -*- lexical-binding: t; -*-
 
+;; Author: Gavin Jaeger-Freeborn
+;; Version: 0.1
+;; Package-Requires: ((emacs "29.1"))
+;; Keywords: languages, lisp, tools
+
+;;; Commentary:
+
 ;; Prototype.  Lisp side: typed-completion.lisp, loaded into the image.
 ;;
 ;; SLY:   (require 'typed-completion) (typed-completion-sly-setup)
@@ -15,6 +22,8 @@
 ;; What we send: the text of the toplevel form from its start up to point.
 ;; If the Lisp image doesn't have TYPED-COMPLETION loaded, the request
 ;; falls back to the editor's normal completion function on the Lisp side.
+
+;;; Code:
 
 (require 'cl-lib)
 
@@ -38,7 +47,8 @@
 (declare-function sly-current-package "sly")
 
 (defun typed-completion--sly-request (orig pattern slyfun)
-  "Around advice for `sly--completion-request-completions'."
+  "Around advice for `sly--completion-request-completions'.
+ORIG is the advised function, called with PATTERN and SLYFUN."
   (if (and (eq slyfun 'slynk-completion:flex-completions)
            (typed-completion--in-code-p))
       (let ((sly-current-thread t)
@@ -46,40 +56,42 @@
             (text (typed-completion--text))
             (pattern (substring-no-properties pattern)))
         (sly-eval
-         `(cl:let ((f (cl:and (cl:find-package "TYPED-COMPLETION")
+         `(cl:let ((cl-user::f (cl:and (cl:find-package "TYPED-COMPLETION")
                               (cl:find-symbol "SLY-FLEX-COMPLETIONS"
                                               "TYPED-COMPLETION"))))
-            (cl:if f
-                   (cl:funcall f ,pattern ',pkg ,text)
-                   (slynk-completion:flex-completions ,pattern ',pkg)))))
+            (cl:if cl-user::f
+                   (cl:funcall cl-user::f ,pattern ',(or pkg 'cl:nil) ,text)
+                   (slynk-completion:flex-completions ,pattern ',(or pkg 'cl:nil))))))
     (funcall orig pattern slyfun)))
 
 (defun typed-completion-sly-setup ()
+  "Make SLY's flex completion type-aware."
   (advice-add 'sly--completion-request-completions :around
               #'typed-completion--sly-request))
 
 ;;;; SLIME
 
 (defvar slime-current-thread)
+(defvar slime-completion-at-point-functions)
 (declare-function slime-eval "slime")
 (declare-function slime-current-package "slime")
 (declare-function slime-symbol-start-pos "slime")
 
 (defun typed-completion--slime-candidates (text)
-  "Ask the Lisp for ranked completions; return propertized strings."
+  "Ask the Lisp for ranked completions for TEXT; return propertized strings."
   (let* ((slime-current-thread t)
          (pkg (slime-current-package))
          (result (slime-eval
-                  `(cl:let ((f (cl:and (cl:find-package "TYPED-COMPLETION")
+                  `(cl:let ((cl-user::f (cl:and (cl:find-package "TYPED-COMPLETION")
                                        (cl:find-symbol "COMPLETIONS"
                                                        "TYPED-COMPLETION"))))
-                     (cl:if f
-                            (cl:funcall f nil ',pkg ,text)
-                            (cl:list nil
-                                     (cl:mapcar (cl:lambda (s) (cl:list s nil nil))
+                     (cl:if cl-user::f
+                            (cl:funcall cl-user::f cl:nil ',(or pkg 'cl:nil) ,text)
+                            (cl:list cl:nil
+                                     (cl:mapcar (cl:lambda (cl-user::s) (cl:list cl-user::s cl:nil cl:nil))
                                                 (cl:first (swank:simple-completions
                                                            ,(car (last (split-string text "[ ()'`]" t)))
-                                                           ',pkg)))))))))
+                                                           ',(or pkg 'cl:nil))))))))))
     (when (car result) (message "%s" (car result)))
     (mapcar (lambda (entry)
               (propertize (nth 0 entry) 'typed-completion-annotation (nth 1 entry)))
@@ -105,6 +117,7 @@
             :exclusive 'no))))
 
 (defun typed-completion-slime-setup ()
+  "Add type-ranked completion to SLIME's `completion-at-point' functions."
   (add-to-list 'slime-completion-at-point-functions
                #'typed-completion-slime-at-point))
 
@@ -124,7 +137,7 @@
                   (sly-current-package)
                 (slime-current-package)))
          (r (typed-completion--eval
-             `(typed-completion:types-at-point ,(typed-completion--text) ',pkg))))
+             `(typed-completion:types-at-point ,(typed-completion--text) ',(or pkg 'cl:nil)))))
     (message "%s\n%s" (car r)
              (mapconcat (lambda (e) (format "%s: %s" (car e) (cadr e)))
                         (cadr r) "   "))

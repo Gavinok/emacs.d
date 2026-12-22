@@ -25,7 +25,7 @@
 (defpackage #:slynk-flymake
   (:use #:cl)
   (:export #:check-buffer #:clear-cache #:*report-notes* #:*use-typed-holes*
-           #:sync-status))
+           #:sync-status #:loaded-source))
 
 (in-package #:slynk-flymake)
 
@@ -978,25 +978,42 @@ condition names."
          (if (and ta tb) (equal (namestring ta) (namestring tb)) (equal (namestring a) (namestring b))))))
 
 (defun read-forms-by-key (text package)
-  "Alist ((kind . name-string) . form) for the definitions in TEXT."
-  (let ((map (make-hash-table :test 'eq)) (out '()))
+  "Alist ((kind . name-string) . form) for the definitions in TEXT.
+Second value: scratch packages to delete.  Third: alist (key . source text)."
+  (let ((map (make-hash-table :test 'eq)) (out '()) (texts '()))
     (multiple-value-bind (tls diags scratch) (read-toplevel-forms text package map)
       (declare (ignore diags))
       (dolist (tl tls)
         (multiple-value-bind (kind name) (definition-key (tl-form tl))
           (when kind
-            (push (cons (cons kind (let ((*package* (tl-scratch tl))) (prin1-to-string name)))
-                        (tl-form tl))
-                  out))))
-      (values (nreverse out) scratch))))
+            (let ((key (cons kind (let ((*package* (tl-scratch tl))) (prin1-to-string name)))))
+              (push (cons key (tl-form tl)) out)
+              (push (cons key (subseq text (tl-start tl) (min (length text) (tl-end tl)))) texts)))))
+      (values (nreverse out) scratch (nreverse texts)))))
+
+(defun read-file-text (file)
+  (with-open-file (s file)
+    (let ((str (make-string (file-length s))))
+      (subseq str 0 (read-sequence str s)))))
+
+(defvar *loaded-snapshot-texts* (make-hash-table :test 'equal)
+  "Like *LOADED-SNAPSHOTS*, with each definition's source text instead of its form:
+namestring -> (file-date . ((kind . name) . text) ...).  For diffs.")
 
 (defvar *loaded-snapshots* (make-hash-table :test 'equal)
   "file namestring -> (write-date . forms-by-key), read while the file on disk was the
 one the image had loaded, so edits saved later can still be compared against it.")
 
+(defun short-label (label shape)
+  "LABEL, plus what SHAPE (a SHAPE-MISMATCH sentence or NIL) says changed."
+  (if shape
+      (format nil "~A · ~A" label (if (search "slots" shape) "slots" "args"))
+      label))
+
 (defun sync-status (text package-name &key file buffer)
-  "One entry (start end status message) per top-level definition in TEXT whose state
-in the image could be determined."
+  "One entry (start end status message label) per top-level definition in TEXT whose
+state in the image could be determined.  LABEL is a few words for inlay hints;
+MESSAGE is the full sentence."
   (sb-thread:with-recursive-lock (*lock*)
     (let* ((map (make-hash-table :test 'eq))
            (*holes* (make-hash-table)) (*hole-counter* 0) (*read-evals* '()) (*text* text)
@@ -1012,14 +1029,12 @@ in the image could be determined."
              (labels ((disk-forms ()
                         (unless disk-read
                           (setf disk-read t)
-                          (let ((dtext (ignore-errors
-                                        (with-open-file (s file)
-                                          (let ((str (make-string (file-length s))))
-                                            (subseq str 0 (read-sequence str s)))))))
+                          (let ((dtext (ignore-errors (read-file-text file))))
                             (when dtext
-                              (multiple-value-bind (forms sc) (read-forms-by-key dtext initial)
+                              (multiple-value-bind (forms sc texts) (read-forms-by-key dtext initial)
                                 (setf disk forms scratch-all (append sc scratch-all))
-                                (setf (gethash (namestring file) *loaded-snapshots*) (cons file-date forms))))))
+                                (setf (gethash (namestring file) *loaded-snapshots*) (cons file-date forms)
+                                      (gethash (namestring file) *loaded-snapshot-texts*) (cons file-date texts))))))
                         disk)
                       (snapshot-forms (date)
                         (let ((e (gethash (namestring file) *loaded-snapshots*)))
@@ -1041,8 +1056,9 @@ in the image could be determined."
                                              (same-file-p (sb-introspect:definition-source-pathname src) file))
                                     (let ((d (sb-introspect:definition-source-file-write-date src)))
                                       (when (and d (or (null best) (> d best))) (setf best d))))))))))
-                      (emit (tl status fmt &rest args)
-                        (push (list (tl-start tl) (tl-end tl) status (apply #'format nil fmt args)) out)))
+                      (emit (tl status label fmt &rest args)
+                        (push (list (tl-start tl) (tl-end tl) status (apply #'format nil fmt args) label)
+                              out)))
                (dolist (tl tls)
                  (let ((*package* (tl-scratch tl)) (form (tl-form tl)))
                    (multiple-value-bind (kind name) (definition-key form)
@@ -1051,9 +1067,9 @@ in the image could be determined."
                               (shape (and (present-in-image kind name form) (shape-mismatch kind name form))))
                          (cond
                            ((not (present-in-image kind name form))
-                            (emit tl :missing "Not loaded: ~A isn't defined in your Lisp yet" pname))
+                            (emit tl :missing "not loaded" "Not loaded: ~A isn't defined in your Lisp yet" pname))
                            ((member kind '(:package :method))
-                            (emit tl :synced "Loaded"))
+                            (emit tl :synced "synced" "Loaded"))
                            (t
                             (let* ((src (definition-source kind name))
                                    (plist (and src (sb-introspect:definition-source-plist src)))
@@ -1065,31 +1081,104 @@ in the image could be determined."
                                                  (and origin file (same-file-p origin file) (loaded-date)))))
                               (cond
                                 ((and src (null origin))
-                                 (emit tl :elsewhere "The loaded ~A was evaluated directly (REPL or C-M-x), not compiled from this file~@[; ~A~]" pname shape))
+                                 (emit tl :elsewhere (short-label "from REPL" shape) "The loaded ~A was evaluated directly (REPL or C-M-x), not compiled from this file~@[; ~A~]" pname shape))
                                 ((and origin file (not (same-file-p origin file))
                                       (not (equal (getf plist :emacs-buffer) buffer)))
-                                 (emit tl :elsewhere "The loaded ~A comes from ~A~@[; ~A~]" pname (file-namestring origin) shape))
+                                 (emit tl :elsewhere (short-label (format nil "from ~A" (file-namestring origin)) shape)
+                                       "The loaded ~A comes from ~A~@[; ~A~]" pname (file-namestring origin) shape))
                                 (compiled-string
                                  (let ((then (ignore-errors
                                               (let ((*readtable* (make-source-readtable (make-hash-table :test 'eq)))
                                                     (*read-eval* nil))
                                                 (read-from-string compiled-string)))))
                                    (if (and then (same-form-p then form))
-                                       (emit tl :synced "Compiled from this text")
-                                       (emit tl :edited "Edited since you compiled it~@[; ~A~]" shape))))
+                                       (emit tl :synced "synced" "Compiled from this text")
+                                       (emit tl :edited (short-label "edited" shape) "Edited since you compiled it~@[; ~A~]" shape))))
                                 ((and src-date file-date (> file-date src-date) (snapshot-forms src-date))
                                  ;; Saved since loading, but we saw the loaded version earlier.
                                  (let ((then (cdr (assoc (cons kind (prin1-to-string name)) (snapshot-forms src-date) :test #'equal))))
-                                   (cond ((null then) (emit tl :edited "Not in the loaded version of this file"))
-                                         ((same-form-p then form) (emit tl :synced "Loaded from this text"))
-                                         (t (emit tl :edited "Edited since the file was loaded~@[; ~A~]" shape)))))
+                                   (cond ((null then) (emit tl :edited "new since load" "Not in the loaded version of this file"))
+                                         ((same-form-p then form) (emit tl :synced "synced" "Loaded from this text"))
+                                         (t (emit tl :edited (short-label "edited" shape) "Edited since the file was loaded~@[; ~A~]" shape)))))
                                 ((and src-date file-date (> file-date src-date))
-                                 (emit tl :file-saved "The file was saved after this was loaded~@[; ~A~]" shape))
+                                 (emit tl :file-saved (short-label "file newer" shape) "The file was saved after this was loaded~@[; ~A~]" shape))
                                 ((and src-date file-date (= file-date src-date))
                                  (let ((then (cdr (assoc (cons kind (prin1-to-string name)) (disk-forms) :test #'equal))))
-                                   (cond ((null then) (emit tl :edited "Not in the loaded version of this file"))
-                                         ((same-form-p then form) (emit tl :synced "Loaded from this text"))
-                                         (t (emit tl :edited "Edited since the file was loaded~@[; ~A~]" shape)))))
-                                (shape (emit tl :edited "Out of sync: ~A" shape)))))))))))))
+                                   (cond ((null then) (emit tl :edited "new since load" "Not in the loaded version of this file"))
+                                         ((same-form-p then form) (emit tl :synced "synced" "Loaded from this text"))
+                                         (t (emit tl :edited (short-label "edited" shape) "Edited since the file was loaded~@[; ~A~]" shape)))))
+                                (shape (emit tl :edited (short-label "out of sync" shape) "Out of sync: ~A" shape)))))))))))))
         (dolist (e scratch-all) (ignore-errors (delete-package (cdr e)))))
       (nreverse out))))
+
+
+;;;; ------------------------------------------------------------------
+;;;; The loaded text of one definition, for diffs.
+
+(defun file-form-text (path key package loaded-date snap-name add-scratch)
+  "(:text TEXT :origin WHERE) for definition KEY as loaded from PATH, or (:none WHY).
+LOADED-DATE is the file date recorded when it was loaded; SNAP-NAME the
+*LOADED-SNAPSHOT-TEXTS* key for the file."
+  (let* ((snap (gethash snap-name *loaded-snapshot-texts*))
+         (from-snap (and snap loaded-date (eql (car snap) loaded-date)
+                         (cdr (assoc key (cdr snap) :test #'equal))))
+         (disk-date (ignore-errors (file-write-date path))))
+    (cond (from-snap
+           (list :text from-snap :origin (format nil "~A as loaded" (file-namestring path))))
+          ((and disk-date (or (null loaded-date) (<= disk-date loaded-date)))
+           ;; The file on disk is the one that was loaded.
+           (let ((dtext (ignore-errors (read-file-text path))))
+             (if (null dtext)
+                 (list :none (format nil "Can't read ~A" (namestring path)))
+                 (multiple-value-bind (forms sc texts) (read-forms-by-key dtext package)
+                   (declare (ignore forms))
+                   (funcall add-scratch sc)
+                   (let ((tx (cdr (assoc key texts :test #'equal))))
+                     (if tx
+                         (list :text tx :origin (file-namestring path))
+                         (list :none (format nil "Not found in ~A" (file-namestring path)))))))))
+          (t (list :none (format nil "~A was saved after it was loaded, and the loaded text wasn't kept"
+                                 (file-namestring path)))))))
+
+(defun loaded-source (text package-name start &key file buffer)
+  "What the image runs for the definition at offset START of TEXT:
+(:text STRING :origin WHERE), or (:none REASON)."
+  (declare (ignore buffer))
+  (sb-thread:with-recursive-lock (*lock*)
+    (let ((map (make-hash-table :test 'eq))
+          (*holes* (make-hash-table)) (*hole-counter* 0) (*read-evals* '()) (*text* text)
+          (initial (guess-package package-name))
+          (scratch-all '()))
+      (unwind-protect
+           (multiple-value-bind (tls diags scratch) (read-toplevel-forms text initial map)
+             (declare (ignore diags))
+             (setf scratch-all scratch)
+             (let ((tl (find-if (lambda (tl) (and (<= (tl-start tl) start) (< start (tl-end tl)))) tls)))
+               (if (null tl)
+                   (list :none "No definition there")
+                   (let ((*package* (tl-scratch tl)) (form (tl-form tl)))
+                     (multiple-value-bind (kind name) (definition-key form)
+                       (cond
+                         ((null kind) (list :none "Not a definition"))
+                         ((not (present-in-image kind name form))
+                          (list :none "Not loaded, so there is nothing to compare with"))
+                         (t
+                          (let* ((key (cons kind (prin1-to-string name)))
+                                 (src (ignore-errors (definition-source kind name)))
+                                 (plist (and src (sb-introspect:definition-source-plist src)))
+                                 (path (and src (sb-introspect:definition-source-pathname src))))
+                            (cond
+                              ((getf plist :emacs-string)
+                               (list :text (getf plist :emacs-string)
+                                     :origin (format nil "compiled from ~A"
+                                                     (or (getf plist :emacs-buffer) "Emacs"))))
+                              (path
+                               (file-form-text path key initial
+                                               (sb-introspect:definition-source-file-write-date src)
+                                               (if (and file (same-file-p path file))
+                                                   (namestring file)
+                                                   (namestring path))
+                                               (lambda (sc) (setf scratch-all (append sc scratch-all)))))
+                              (src (list :none "Evaluated directly (REPL or C-M-x); no source was kept"))
+                              (t (list :none "SBCL recorded no source for this definition")))))))))))
+        (dolist (e scratch-all) (ignore-errors (delete-package (cdr e))))))))

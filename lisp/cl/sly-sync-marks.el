@@ -1,15 +1,39 @@
 ;;; sly-sync-marks.el --- Mark forms that differ from what the Lisp is running  -*- lexical-binding: t; -*-
 
-;; Prototype, in the spirit of CIDER's load-state indicators.  A fringe mark on each
-;; top-level definition says whether the connected Lisp is running this text:
+;; Author: Gavin Jaeger-Freeborn
+;; Version: 0.1
+;; Package-Requires: ((emacs "29.1"))
+;; Keywords: languages, lisp, tools
+
+;;; Commentary:
+
+;; Prototype, in the spirit of CIDER's load-state indicators.  Says, for each
+;; top-level definition, whether the connected Lisp is running this text.
 ;;
-;;   green   compiled or loaded from exactly this text
-;;   amber   edited since compiled, not loaded yet, loaded from another file or
-;;           the REPL, or the file was saved after it was loaded
+;; By default (`sly-sync-marks-style' = inline) a small dim label follows the
+;; header of each definition that is out of sync:
+;;
+;;   (defun parse (stream &key strict) ◦ edited · args
+;;
+;; Labels: edited, new since load, not loaded, from REPL, from other.lisp,
+;; file newer; "· args" / "· slots" when the lambda list or slots changed.
+;; `above' puts the label on a line above instead; `left-fringe' and
+;; `right-fringe' show green/amber bars on every definition.
 ;;
 ;; Usage:  (load "/path/to/sly-sync-marks.el")   then M-x sly-sync-marks-mode
-;; Hover a mark (or C-c C-s with point in the form) to see why; C-c C-] jumps to the
-;; next amber form; C-c M-k compiles just the amber forms.  It shares its Lisp side with sly-flymake.
+;; Hover a mark to see why.  `sly-sync-marks-next' (jump to the next
+;; out-of-sync form) is unbound; bind it yourself, e.g.
+;;   (keymap-set sly-editing-mode-map "C-c C-]" #'sly-sync-marks-next)
+;; M-RET (or a click on the label, right-click, or Embark on the definition's
+;; header) offers actions: compile, diff with the loaded version, break on or
+;; step the next call, trace, who calls, describe, undefine, hide the mark.
+;; `sly-sync-marks-describe' (say why) and `sly-sync-marks-compile-stale'
+;; (compile just the out-of-sync forms) have no keys either, to stay clear of
+;; SLY's own; bind them yourself, e.g.
+;;   (keymap-set sly-sync-marks-mode-map "C-c C-d C-s" #'sly-sync-marks-describe)
+;; It shares its Lisp side with sly-flymake.
+
+;;; Code:
 
 (require 'cl-lib)
 (eval-and-compile
@@ -26,18 +50,58 @@
   :group 'sly-flymake)
 
 (defface sly-sync-marks-synced
-  '((((background dark)) :foreground "#6abf69")
-    (t :foreground "#2e7d32"))
+  '((t :inherit success))
   "Mark for a form the Lisp is running as written.")
 
 (defface sly-sync-marks-stale
-  '((((background dark)) :foreground "#ffb74d")
-    (t :foreground "#e65100"))
+  '((t :inherit warning))
   "Mark for a form that differs from what the Lisp is running.")
+
+(defface sly-sync-marks-hint
+  '((t :inherit shadow :height 0.8))
+  "Inlay text saying how a definition differs from what the Lisp is running.")
 
 (defcustom sly-sync-marks-idle-delay 1.5
   "Seconds of idle time before the marks are refreshed."
   :type 'number)
+
+(defun sly-sync-marks--set-and-redraw (symbol value)
+  "Setter for display options: set SYMBOL to VALUE and redraw every buffer."
+  (set-default symbol value)
+  (when (fboundp 'sly-sync-marks--redraw-all)
+    (sly-sync-marks--redraw-all)))
+
+(defcustom sly-sync-marks-style 'inline
+  "How a definition's sync state is shown.
+`inline'        small dim text right after the definition's header
+                (its name and lambda list), only for forms out of sync
+`above'         the same text on a line of its own above the definition
+`left-fringe'   a green or amber bar in the left fringe on every definition
+`right-fringe'  the same bar in the right fringe, away from diff-hl"
+  :type '(choice (const inline) (const above) (const left-fringe) (const right-fringe))
+  :initialize #'custom-initialize-default
+  :set #'sly-sync-marks--set-and-redraw)
+
+(defcustom sly-sync-marks-show-synced nil
+  "With the `inline' and `above' styles, also label definitions that are in sync.
+The fringe styles always mark them green."
+  :type 'boolean
+  :initialize #'custom-initialize-default
+  :set #'sly-sync-marks--set-and-redraw)
+
+(defcustom sly-sync-marks-hint-prefix "◦ "
+  "Text put before each inlay label."
+  :type 'string
+  :initialize #'custom-initialize-default
+  :set #'sly-sync-marks--set-and-redraw)
+
+(defcustom sly-sync-marks-inline-column nil
+  "With the `inline' style: nil puts the label one space after the header;
+a number lines labels up at that column, like comments (one space after the
+header when it already reaches that far)."
+  :type '(choice (const :tag "Right after the header" nil) integer)
+  :initialize #'custom-initialize-default
+  :set #'sly-sync-marks--set-and-redraw)
 
 (when (fboundp 'define-fringe-bitmap)
   (define-fringe-bitmap 'sly-sync-marks-bar
@@ -56,40 +120,160 @@
 
 ;;;; Drawing
 
-(defun sly-sync-marks--indicator (stale)
+(defun sly-sync-marks--indicator (stale side)
   (propertize " " 'display
-              `(left-fringe sly-sync-marks-bar
-                            ,(if stale 'sly-sync-marks-stale 'sly-sync-marks-synced))))
+              `(,side sly-sync-marks-bar
+                      ,(if stale 'sly-sync-marks-stale 'sly-sync-marks-synced))))
 
-(defun sly-sync-marks--set (ov status message)
-  (let ((stale (not (eq status :synced))))
-    (overlay-put ov 'sly-sync-status status)
-    (overlay-put ov 'help-echo message)
-    (overlay-put ov 'before-string (sly-sync-marks--indicator stale))))
+(defun sly-sync-marks--fallback-label (status)
+  "A label for STATUS when the Lisp side sent none (an older slynk-flymake)."
+  (pcase status
+    (:synced "synced") (:edited "edited") (:missing "not loaded")
+    (:elsewhere "loaded elsewhere") (:file-saved "file newer")
+    (_ (format "%s" status))))
+
+(defconst sly-sync-marks--lambda-list-definers
+  '("defun" "defmacro" "defgeneric" "define-compiler-macro" "deftype"
+    "define-modify-macro" "define-method-combination")
+  "Definers whose header is the name followed by a lambda list.")
+
+(defconst sly-sync-marks--superclass-definers '("defclass" "define-condition")
+  "Definers whose header is the name followed by a list of superclasses.")
+
+(defun sly-sync-marks--form-head (start)
+  "Parse the head of the definition starting at START.
+Returns (OP NAME-BEG NAME-END HEADER-END), OP downcased without any package
+prefix, or nil if the form can't be parsed.  The header is the operator and
+name, plus the lambda list for function-like definers (after any `defmethod'
+qualifiers) or the superclass list for classes."
+  (save-excursion
+    (with-syntax-table lisp-mode-syntax-table
+      (condition-case nil
+          (progn
+            (goto-char start)
+            (down-list 1)
+            (let* ((op-start (point))
+                   (op (progn (forward-sexp 1)
+                              (replace-regexp-in-string
+                               "\\`.*:" "" (downcase (buffer-substring-no-properties op-start (point))))))
+                   (name-end (progn (forward-sexp 1) (point)))
+                   (name-beg (save-excursion (backward-sexp 1) (point))))
+              (cond ((member op sly-sync-marks--lambda-list-definers) (forward-sexp 1))
+                    ((member op sly-sync-marks--superclass-definers) (forward-sexp 1))
+                    ((equal op "defmethod")
+                     ;; Qualifiers (:around, ...) come before the lambda list.
+                     (while (progn (forward-comment (buffer-size))
+                                   (not (eq (char-after) ?\()))
+                       (forward-sexp 1))
+                     (forward-sexp 1)))
+              (list op name-beg name-end (point))))
+        (error nil)))))
+
+(defun sly-sync-marks--header-end (start)
+  "Return where the header of the definition starting at START ends.
+See `sly-sync-marks--form-head'.  If it can't be parsed, this is the end of
+the first line."
+  (or (nth 3 (sly-sync-marks--form-head start))
+      (save-excursion (goto-char start) (line-end-position))))
+
+(defvar sly-sync-marks-hint-map
+  (let ((m (make-sparse-keymap)))
+    (define-key m [mouse-1] #'sly-sync-marks-act-at-click)
+    m)
+  "Keymap on inlay labels.")
+
+(defun sly-sync-marks--hint-string (ov)
+  (propertize (concat sly-sync-marks-hint-prefix
+                      (or (overlay-get ov 'sly-sync-label)
+                          (sly-sync-marks--fallback-label (overlay-get ov 'sly-sync-status))))
+              'face 'sly-sync-marks-hint
+              'mouse-face 'highlight
+              'keymap sly-sync-marks-hint-map
+              'sly-sync-ov ov
+              'help-echo (concat (overlay-get ov 'help-echo) "\nmouse-1: actions")))
+
+(defun sly-sync-marks--make-hint (ov style)
+  "A new overlay showing OV's state as inlay text, in STYLE (`inline' or `above')."
+  (let* ((start (overlay-start ov))
+         (text (sly-sync-marks--hint-string ov))
+         hint)
+    (pcase style
+      ('above
+       (save-excursion
+         (goto-char start)
+         (let ((col (current-column)) (bol (line-beginning-position)))
+           ;; Zero-width at the line's start: typing there goes after it, so
+           ;; the label stays on its own line above the code.
+           (setq hint (make-overlay bol bol))
+           (overlay-put hint 'before-string (concat (make-string col ?\s) text "\n")))))
+      (_
+       (let* ((end (sly-sync-marks--header-end start))
+              (col (save-excursion (goto-char end) (current-column)))
+              (gap (if (and sly-sync-marks-inline-column (< (1+ col) sly-sync-marks-inline-column))
+                       (propertize " " 'display `(space :align-to ,sly-sync-marks-inline-column))
+                     " ")))
+         ;; Rear-advance: text typed right after the header pushes the label along.
+         (setq hint (make-overlay start end nil nil t))
+         (overlay-put hint 'after-string (concat gap text)))))
+    (overlay-put hint 'sly-hint-kind 'sync)
+    hint))
+
+(defun sly-sync-marks--render (ov)
+  "Show OV's state in the current `sly-sync-marks-style'."
+  (let ((stale (not (eq (overlay-get ov 'sly-sync-status) :synced)))
+        (old (overlay-get ov 'sly-sync-hint)))
+    (when old (delete-overlay old))
+    (overlay-put ov 'sly-sync-hint nil)
+    (overlay-put ov 'before-string nil)
+    (pcase (and (not (sly-sync-marks--hidden-p ov)) sly-sync-marks-style)
+      ('nil nil)                        ; hidden with "Hide this mark"
+      ((and (or 'left-fringe 'right-fringe) side)
+       (overlay-put ov 'before-string (sly-sync-marks--indicator stale side)))
+      (style
+       (when (or stale sly-sync-marks-show-synced)
+         (overlay-put ov 'sly-sync-hint (sly-sync-marks--make-hint ov style)))))))
+
+(defun sly-sync-marks--set (ov status message &optional label)
+  (overlay-put ov 'sly-sync-status status)
+  (overlay-put ov 'sly-sync-label label)
+  (overlay-put ov 'help-echo message)
+  (sly-sync-marks--render ov))
 
 (defun sly-sync-marks--edited (ov after &rest _)
-  "Turn a green mark amber as soon as its form is edited, like CIDER does."
+  "Mark the synced form of overlay OV as edited when it changes, like CIDER.
+AFTER is non-nil when called after the change."
   (when (and after (eq (overlay-get ov 'sly-sync-status) :synced))
-    (sly-sync-marks--set ov :edited "Edited since the last check")
+    (sly-sync-marks--set ov :edited "Edited since the last check" "edited")
     (force-mode-line-update)))
 
 (defun sly-sync-marks--clear ()
-  (mapc #'delete-overlay sly-sync-marks--overlays)
+  (dolist (ov sly-sync-marks--overlays)
+    (let ((hint (overlay-get ov 'sly-sync-hint)))
+      (when hint (delete-overlay hint)))
+    (delete-overlay ov))
   (setq sly-sync-marks--overlays nil))
 
+(defun sly-sync-marks--redraw-all ()
+  "Show every buffer's marks again, after a display option changed."
+  (dolist (b (buffer-list))
+    (with-current-buffer b
+      (when (bound-and-true-p sly-sync-marks-mode)
+        (mapc #'sly-sync-marks--render sly-sync-marks--overlays)))))
+
 (defun sly-sync-marks--draw (entries)
+  "ENTRIES: (start end status message [label]), 0-based offsets into the buffer."
   (sly-sync-marks--clear)
   (save-restriction
     (widen)
     (let ((max (point-max)))
       (dolist (e entries)
-        (cl-destructuring-bind (start end status message) e
+        (cl-destructuring-bind (start end status message &optional label) e
           (let ((ov (make-overlay (min max (1+ start)) (min max (1+ end)))))
             (overlay-put ov 'sly-sync-marks t)
             (overlay-put ov 'modification-hooks (list #'sly-sync-marks--edited))
             (overlay-put ov 'insert-in-front-hooks (list #'sly-sync-marks--edited))
-            (sly-sync-marks--set ov status message)
-            (push ov sly-sync-marks--overlays))))))
+            (push ov sly-sync-marks--overlays)
+            (sly-sync-marks--set ov status message label))))))
   (force-mode-line-update))
 
 ;;;; Asking the Lisp
@@ -106,6 +290,7 @@
   (setq sly-sync-marks--last-error message)
   (force-mode-line-update))
 
+;;;###autoload
 (defun sly-sync-marks-refresh (&optional buffer)
   "Ask the connected Lisp which definitions in BUFFER it is running."
   (interactive)
@@ -122,7 +307,7 @@
                 (run-at-time sly-flymake-timeout nil #'sly-sync-marks--timeout buf id)))
         (sly-flymake--eval-async
          (sly-flymake--remote-call "SYNC-STATUS" text (sly-flymake--initial-package)
-                                   :file (and buffer-file-name (expand-file-name buffer-file-name))
+                                   :file (if buffer-file-name (expand-file-name buffer-file-name) 'cl:nil)
                                    :buffer (buffer-name))
          (lambda (result)
            (when (buffer-live-p buf)
@@ -168,7 +353,7 @@
 ;;;; Compiling only what's out of sync
 
 (defun sly-sync-marks--compile-region (start end)
-  "C-c C-c on START..END, with point there so the right package is used."
+  "Compile START..END, with point there so the right package is used."
   (save-excursion
     (goto-char start)
     (pcase (sly-flymake--backend)
@@ -176,8 +361,9 @@
       ('slime (slime-compile-region start end)))))
 
 (defun sly-sync-marks--struct-reshape-p (ov)
-  "True for a DEFSTRUCT whose slots changed: SBCL can't redefine that in place,
-and asks in the debugger, so leave it for a deliberate C-c C-c."
+  "Return non-nil if overlay OV is a DEFSTRUCT whose slots changed.
+SBCL can't redefine that in place and asks in the debugger, so leave it for
+a deliberate \\[sly-compile-defun]."
   (and (string-match-p "slots" (or (overlay-get ov 'help-echo) ""))
        (save-excursion
          (goto-char (overlay-start ov))
@@ -216,6 +402,347 @@ that definition.  Structs whose slots changed are skipped with a message."
                ""))
     (length todo)))
 
+;;;; Actions on a definition
+;;
+;; One table, offered by M-RET (`sly-sync-marks-act'), a click on the label,
+;; the right-click menu (`context-menu-mode') and Embark.  Each action is a
+;; command: called with a form overlay, or interactively on the form at point.
+
+(defvar sly-compilation-policy)
+(declare-function sly-compute-policy "sly")
+(declare-function sly-edit-definition "sly")
+(declare-function sly-describe-symbol "sly")
+(declare-function sly-disassemble-symbol "sly")
+(declare-function sly-who-calls "sly")
+(declare-function sly-who-macroexpands "sly")
+(declare-function sly-undefine-function "sly")
+(declare-function sly-trace-dialog-toggle-trace "sly-trace-dialog")
+
+(defcustom sly-sync-marks-actions
+  '(("Compile"                   sly-sync-marks-action-compile        sly-sync-marks--stale-p)
+    ("Compile all out of sync"   sly-sync-marks-compile-stale         sly-sync-marks--any-stale-p)
+    ("Diff with loaded version"  sly-sync-marks-action-diff           sly-sync-marks--diffable-p)
+    ("Go to loaded definition"   sly-sync-marks-action-jump           sly-sync-marks--elsewhere-p)
+    ("Toggle break on next call" sly-sync-marks-action-break          sly-sync-marks--loaded-function-p)
+    ("Step next call"            sly-sync-marks-action-step           sly-sync-marks--function-p)
+    ("Trace (dialog)"            sly-sync-marks-action-trace          sly-sync-marks--callable-p)
+    ("Who calls"                 sly-sync-marks-action-who-calls      sly-sync-marks--callable-p)
+    ("Describe"                  sly-sync-marks-action-describe       sly-sync-marks--loaded-p)
+    ("Disassemble"               sly-sync-marks-action-disassemble    sly-sync-marks--loaded-function-p)
+    ("Undefine"                  sly-sync-marks-action-undefine       sly-sync-marks--loaded-callable-p)
+    ("Hide this mark"            sly-sync-marks-action-hide           always))
+  "Actions offered for a definition: (LABEL COMMAND PREDICATE).
+PREDICATE is called with the form's overlay and decides whether the action is
+offered.  COMMAND is called with the overlay as its only argument."
+  :type '(repeat (list string function function)))
+
+;;;;; What the form is
+
+(defun sly-sync-marks--ov-status (ov) (overlay-get ov 'sly-sync-status))
+
+(defun sly-sync-marks--ov-head (ov)
+  (sly-sync-marks--form-head (overlay-start ov)))
+
+(defun sly-sync-marks--ov-op (ov) (car (sly-sync-marks--ov-head ov)))
+
+(defun sly-sync-marks--ov-name (ov)
+  "Return the name of the definition of overlay OV as a string.
+That is the symbol, or the first one of a list name like DEFSTRUCT's
+\(point (:conc-name p-))."
+  (pcase (sly-sync-marks--ov-head ov)
+    (`(,_ ,beg ,end ,_)
+     (let ((text (buffer-substring-no-properties beg end)))
+       (if (string-prefix-p "(" text)
+           (save-excursion
+             (with-syntax-table lisp-mode-syntax-table
+               (goto-char beg) (down-list 1)
+               (let ((s (point))) (forward-sexp 1) (buffer-substring-no-properties s (point)))))
+         text)))))
+
+(defun sly-sync-marks--ov-key (ov)
+  (cons (sly-sync-marks--ov-op ov) (sly-sync-marks--ov-name ov)))
+
+(defun sly-sync-marks--stale-p (ov) (not (eq (sly-sync-marks--ov-status ov) :synced)))
+(defun sly-sync-marks--any-stale-p (_ov)
+  (cl-some #'sly-sync-marks--stale-p sly-sync-marks--overlays))
+(defun sly-sync-marks--loaded-p (ov) (not (eq (sly-sync-marks--ov-status ov) :missing)))
+(defun sly-sync-marks--diffable-p (ov)
+  (memq (sly-sync-marks--ov-status ov) '(:edited :file-saved :elsewhere)))
+(defun sly-sync-marks--elsewhere-p (ov) (eq (sly-sync-marks--ov-status ov) :elsewhere))
+(defun sly-sync-marks--function-p (ov)
+  (member (sly-sync-marks--ov-op ov) '("defun" "defgeneric" "defmethod")))
+(defun sly-sync-marks--callable-p (ov)
+  (or (sly-sync-marks--function-p ov) (equal (sly-sync-marks--ov-op ov) "defmacro")))
+(defun sly-sync-marks--loaded-function-p (ov)
+  (and (sly-sync-marks--function-p ov) (sly-sync-marks--loaded-p ov)))
+(defun sly-sync-marks--loaded-callable-p (ov)
+  (and (sly-sync-marks--callable-p ov) (sly-sync-marks--loaded-p ov)))
+
+;;;;; Hidden marks
+
+(defvar-local sly-sync-marks--hidden nil
+  "Keys (OP . NAME) of definitions whose marks were hidden; they survive refreshes.")
+
+(defun sly-sync-marks--hidden-p (ov)
+  (and sly-sync-marks--hidden
+       (member (sly-sync-marks--ov-key ov) sly-sync-marks--hidden)))
+
+(defun sly-sync-marks-unhide-all ()
+  "Show again every mark hidden in this buffer."
+  (interactive)
+  (setq sly-sync-marks--hidden nil)
+  (mapc #'sly-sync-marks--render sly-sync-marks--overlays)
+  (message "All sync marks shown again"))
+
+;;;;; Choosing
+
+(defun sly-sync-marks--form-at-point ()
+  (or (sly-sync-marks--at (point))
+      (save-excursion (beginning-of-defun) (sly-sync-marks--at (point)))))
+
+(defun sly-sync-marks--actions-for (ov)
+  (cl-remove-if-not (lambda (a) (funcall (nth 2 a) ov)) sly-sync-marks-actions))
+
+(defun sly-sync-marks--choose (ov)
+  "Ask which action to run on OV's definition, then run it."
+  (let* ((acts (sly-sync-marks--actions-for ov))
+         (choice (completing-read
+                  (format "%s (%s): " (or (sly-sync-marks--ov-name ov) "form")
+                          (or (overlay-get ov 'sly-sync-label)
+                              (sly-sync-marks--fallback-label (sly-sync-marks--ov-status ov))))
+                  (mapcar #'car acts) nil t)))
+    (funcall (nth 1 (assoc choice acts)) ov)))
+
+;;;###autoload
+(defun sly-sync-marks-act (&optional unhide)
+  "Choose an action for the definition at point: compile, diff, debug...
+With a prefix argument UNHIDE, show again the marks hidden with
+\"Hide this mark\"."
+  (interactive "P")
+  (if unhide
+      (sly-sync-marks-unhide-all)
+    (let ((ov (sly-sync-marks--form-at-point)))
+      (unless ov (user-error "No sync mark on the definition here"))
+      (sly-sync-marks--choose ov))))
+
+(defun sly-sync-marks-act-at-click (event)
+  "Choose an action for the definition whose label was clicked in EVENT."
+  (interactive "e")
+  (let* ((posn (event-start event))
+         (str (posn-string posn))
+         (ov (and str (get-text-property (cdr str) 'sly-sync-ov (car str)))))
+    (when (and ov (overlay-buffer ov))
+      (select-window (posn-window posn))
+      (with-current-buffer (overlay-buffer ov)
+        (sly-sync-marks--choose ov)))))
+
+(defun sly-sync-marks-context-menu (menu click)
+  "Add a \"Sync\" submenu to MENU for the definition under CLICK.
+For use in `context-menu-functions'."
+  (let* ((pos (posn-point (event-start click)))
+         (ov (and (integer-or-marker-p pos) (sly-sync-marks--at pos))))
+    (when ov
+      (let ((sub (make-sparse-keymap "Sync")))
+        (dolist (a (reverse (sly-sync-marks--actions-for ov)))
+          (let ((fn (nth 1 a)))
+            (define-key sub (vector (intern (concat "sly-sync-" (nth 0 a))))
+                        `(menu-item ,(nth 0 a) ,(lambda () (interactive) (funcall fn ov))))))
+        (define-key-after menu [sly-sync-marks-separator] menu-bar-separator)
+        (define-key-after menu [sly-sync-marks] `(menu-item "Sync" ,sub)))))
+  menu)
+
+;;;;; The actions
+
+(defun sly-sync-marks--ov-or-point (ov)
+  (or ov (sly-sync-marks--form-at-point) (user-error "No sync mark on the definition here")))
+
+(defmacro sly-sync-marks--at-name (ov &rest body)
+  "Run BODY with point on OV's definition name."
+  (declare (indent 1))
+  `(save-excursion
+     (goto-char (or (nth 1 (sly-sync-marks--ov-head ,ov)) (1+ (overlay-start ,ov))))
+     ,@body))
+
+(defun sly-sync-marks--name-or-error (ov)
+  (or (sly-sync-marks--ov-name ov) (user-error "Can't find this definition's name")))
+
+(defun sly-sync-marks-action-compile (&optional ov)
+  "Compile the definition, like \\[sly-compile-defun] on it.
+OV is the form's overlay, by default the one at point."
+  (interactive)
+  (setq ov (sly-sync-marks--ov-or-point ov))
+  (when (or (not (sly-sync-marks--struct-reshape-p ov))
+            (yes-or-no-p "This struct's slots changed; SBCL will ask in the debugger how to redefine it.  Compile? "))
+    (sly-sync-marks--compile-region (overlay-start ov) (overlay-end ov))))
+
+(defun sly-sync-marks-action-step (&optional ov)
+  "Compile the definition OV with full debug settings, then break on its call.
+In the debugger, s, x and o step in, over and out."
+  (interactive)
+  (setq ov (sly-sync-marks--ov-or-point ov))
+  (let ((name (sly-sync-marks--name-or-error ov))
+        (buf (current-buffer)))
+    (letrec ((after (lambda (&rest _)
+                      (remove-hook 'sly-compilation-finished-hook after)
+                      (when (buffer-live-p buf)
+                        (with-current-buffer buf (sly-sync-marks--set-break name :on))))))
+      (add-hook 'sly-compilation-finished-hook after)
+      (let ((sly-compilation-policy (sly-compute-policy '(4))))
+        (sly-sync-marks--compile-region (overlay-start ov) (overlay-end ov))))))
+
+(defun sly-sync-marks--set-break (name how)
+  "Break in the debugger each time NAME is called, using SBCL's trace.
+HOW is :on, :off or :toggle; it runs (trace NAME :break t) or untraces."
+  (sly-flymake--eval-async
+   `(cl:handler-case
+        (cl:let* ((cl:*read-eval* cl:nil)
+                  (cl-user::sym (cl:read-from-string ,name))
+                  (cl-user::on (cl:member cl-user::sym (cl:eval '(cl:trace)) :test (cl:function cl:equal))))
+          (cl:if ,(pcase how
+                    (:on 'cl:t) (:off 'cl:nil)
+                    (_ '(cl:not cl-user::on)))
+                 (cl:progn (cl:when cl-user::on (cl:eval (cl:list 'cl:untrace cl-user::sym)))
+                           (cl:eval (cl:list 'cl:trace cl-user::sym :break 'cl:t))
+                           (cl:format cl:nil "Will break on the next call to ~S" cl-user::sym))
+                 (cl:progn (cl:eval (cl:list 'cl:untrace cl-user::sym))
+                           (cl:format cl:nil "No longer breaking on ~S" cl-user::sym))))
+      (cl:error (cl-user::e) (cl:format cl:nil "Couldn't trace ~A: ~A" ,name cl-user::e)))
+   (lambda (r) (message "%s" (if (stringp r) r (or (plist-get r :failed) r))))))
+
+(defun sly-sync-marks-action-break (&optional ov)
+  "Toggle breaking into the debugger on the definition's next call.
+OV is the form's overlay, by default the one at point."
+  (interactive)
+  (setq ov (sly-sync-marks--ov-or-point ov))
+  (sly-sync-marks--set-break (sly-sync-marks--name-or-error ov) :toggle))
+
+(defun sly-sync-marks-action-trace (&optional ov)
+  "Toggle tracing the definition in SLY's trace dialog.
+OV is the form's overlay, by default the one at point."
+  (interactive)
+  (setq ov (sly-sync-marks--ov-or-point ov))
+  (unless (fboundp 'sly-trace-dialog-toggle-trace)
+    (user-error "The sly-trace-dialog contrib isn't loaded"))
+  (sly-sync-marks--at-name ov (call-interactively #'sly-trace-dialog-toggle-trace)))
+
+(defun sly-sync-marks-action-jump (&optional ov)
+  "Go to where the running definition came from.
+OV is the form's overlay, by default the one at point."
+  (interactive)
+  (setq ov (sly-sync-marks--ov-or-point ov))
+  (sly-edit-definition (sly-sync-marks--name-or-error ov)))
+
+(defun sly-sync-marks-action-who-calls (&optional ov)
+  "List the callers (or, for a macro, the expanders) of the definition.
+OV is the form's overlay, by default the one at point."
+  (interactive)
+  (setq ov (sly-sync-marks--ov-or-point ov))
+  (let ((name (sly-sync-marks--name-or-error ov)))
+    (if (equal (sly-sync-marks--ov-op ov) "defmacro")
+        (sly-who-macroexpands name)
+      (sly-who-calls name))))
+
+(defun sly-sync-marks-action-describe (&optional ov)
+  "Describe the definition's symbol.
+OV is the form's overlay, by default the one at point."
+  (interactive)
+  (setq ov (sly-sync-marks--ov-or-point ov))
+  (sly-describe-symbol (sly-sync-marks--name-or-error ov)))
+
+(defun sly-sync-marks-action-disassemble (&optional ov)
+  "Disassemble the running function.
+OV is the form's overlay, by default the one at point."
+  (interactive)
+  (setq ov (sly-sync-marks--ov-or-point ov))
+  (sly-disassemble-symbol (sly-sync-marks--name-or-error ov)))
+
+(defun sly-sync-marks-action-undefine (&optional ov)
+  "Remove the running function or macro from the image (fmakunbound).
+OV is the form's overlay, by default the one at point."
+  (interactive)
+  (setq ov (sly-sync-marks--ov-or-point ov))
+  (let ((name (sly-sync-marks--name-or-error ov)))
+    (when (yes-or-no-p (format "Undefine %s in the Lisp? " name))
+      (sly-undefine-function name))))
+
+(defun sly-sync-marks-action-hide (&optional ov)
+  "Hide this definition's mark until \\[universal-argument] \\[sly-sync-marks-act].
+OV is the form's overlay, by default the one at point."
+  (interactive)
+  (setq ov (sly-sync-marks--ov-or-point ov))
+  (cl-pushnew (sly-sync-marks--ov-key ov) sly-sync-marks--hidden :test #'equal)
+  (sly-sync-marks--render ov))
+
+(defun sly-sync-marks-action-diff (&optional ov)
+  "Diff the definition's text with the version the Lisp is running.
+OV is the form's overlay, by default the one at point."
+  (interactive)
+  (setq ov (sly-sync-marks--ov-or-point ov))
+  (let* ((buf (current-buffer))
+         (name (or (sly-sync-marks--ov-name ov) "form"))
+         (start (overlay-start ov))
+         (here (buffer-substring-no-properties start (overlay-end ov)))
+         (text (save-restriction (widen) (buffer-substring-no-properties (point-min) (point-max)))))
+    (sly-flymake--eval-async
+     (sly-flymake--remote-call "LOADED-SOURCE" text (sly-flymake--initial-package) (1- start)
+                               :file (if buffer-file-name (expand-file-name buffer-file-name) 'cl:nil)
+                               :buffer (buffer-name))
+     (lambda (r)
+       (cond ((plist-get r :failed) (message "Diff: %s" (plist-get r :failed)))
+             ((plist-get r :none) (message "Nothing to diff with: %s" (plist-get r :none)))
+             ((plist-get r :text)
+              (sly-sync-marks--show-diff name (plist-get r :origin) (plist-get r :text)
+                                         (buffer-name buf) here))
+             (t (message "Diff: unexpected reply %S" r)))))))
+
+(defun sly-sync-marks--show-diff (name origin loaded bufname here)
+  (let ((old (get-buffer-create (format " *sly-sync %s: %s*" name origin)))
+        (new (get-buffer-create (format " *sly-sync %s: %s*" name bufname))))
+    (dolist (b (list (cons old loaded) (cons new here)))
+      (with-current-buffer (car b)
+        (erase-buffer)
+        (insert (cdr b))
+        (unless (string-suffix-p "\n" (cdr b)) (insert "\n"))))
+    (diff-buffers old new)))
+
+;;;;; Embark
+
+(defun sly-sync-marks-embark-target ()
+  "Target the marked definition whose header point is on as `sly-sync-form'.
+The header is the operator, name and lambda list."
+  (when (bound-and-true-p sly-sync-marks-mode)
+    (let ((ov (sly-sync-marks--at (point))))
+      (when ov
+        (let ((head (sly-sync-marks--ov-head ov)))
+          (when (and head (<= (point) (nth 3 head)))
+            `(sly-sync-form ,(or (sly-sync-marks--ov-name ov) "form")
+                            ,(overlay-start ov) . ,(overlay-end ov))))))))
+
+(defvar sly-sync-marks-embark-map
+  (let ((m (make-sparse-keymap)))
+    (define-key m "c" #'sly-sync-marks-action-compile)
+    (define-key m "C" #'sly-sync-marks-compile-stale)
+    (define-key m "=" #'sly-sync-marks-action-diff)
+    (define-key m "." #'sly-sync-marks-action-jump)
+    (define-key m "b" #'sly-sync-marks-action-break)
+    (define-key m "s" #'sly-sync-marks-action-step)
+    (define-key m "t" #'sly-sync-marks-action-trace)
+    (define-key m "r" #'sly-sync-marks-action-who-calls)
+    (define-key m "h" #'sly-sync-marks-action-describe)
+    (define-key m "D" #'sly-sync-marks-action-disassemble)
+    (define-key m "U" #'sly-sync-marks-action-undefine)
+    (define-key m "x" #'sly-sync-marks-action-hide)
+    m)
+  "Embark actions on a `sly-sync-form' target.")
+
+(defvar embark-target-finders)
+(defvar embark-keymap-alist)
+(defvar embark-general-map)
+(with-eval-after-load 'embark
+  (set-keymap-parent sly-sync-marks-embark-map embark-general-map)
+  (add-to-list 'embark-target-finders #'sly-sync-marks-embark-target)
+  (add-to-list 'embark-keymap-alist '(sly-sync-form . sly-sync-marks-embark-map)))
+
 ;;;; Commands and mode line
 
 (defun sly-sync-marks--at (pos)
@@ -250,10 +777,24 @@ that definition.  Structs whose slots changed are skipped with a message."
 
 (defvar sly-sync-marks-mode-map
   (let ((m (make-sparse-keymap)))
-    (define-key m (kbd "C-c C-s") #'sly-sync-marks-describe)
-    (define-key m (kbd "C-c C-]") #'sly-sync-marks-next)
-    (define-key m (kbd "C-c M-k") #'sly-sync-marks-compile-stale)
+    (define-key m (kbd "M-RET") #'sly-sync-marks-act)
     m))
+
+(defun sly-sync-marks--mode-in-use-p ()
+  "Non-nil if `sly-sync-marks-mode' is on in any buffer."
+  (cl-some (lambda (b) (buffer-local-value 'sly-sync-marks-mode b))
+           (buffer-list)))
+
+(defun sly-sync-marks--remove-global ()
+  "Cancel the idle timer and remove the global hooks of `sly-sync-marks-mode'."
+  (when (timerp sly-sync-marks--timer) (cancel-timer sly-sync-marks--timer))
+  (setq sly-sync-marks--timer nil)
+  (remove-hook 'sly-compilation-finished-hook #'sly-sync-marks--refresh-all)
+  (remove-hook 'slime-compilation-finished-hook #'sly-sync-marks--refresh-all)
+  (remove-hook 'sly-connected-hook #'sly-sync-marks--refresh-all)
+  (remove-hook 'slime-connected-hook #'sly-sync-marks--refresh-all)
+  (remove-hook 'sly-net-process-close-hooks #'sly-sync-marks--connection-closed)
+  (remove-hook 'slime-net-process-close-hooks #'sly-sync-marks--connection-closed))
 
 ;;;###autoload
 (define-minor-mode sly-sync-marks-mode
@@ -262,6 +803,7 @@ that definition.  Structs whose slots changed are skipped with a message."
   (if sly-sync-marks-mode
       (progn
         (add-hook 'after-save-hook #'sly-sync-marks-refresh nil t)
+        (add-hook 'context-menu-functions #'sly-sync-marks-context-menu 20 t)
         (add-hook 'sly-compilation-finished-hook #'sly-sync-marks--refresh-all)
         (add-hook 'slime-compilation-finished-hook #'sly-sync-marks--refresh-all)
         (add-hook 'sly-connected-hook #'sly-sync-marks--refresh-all)
@@ -273,8 +815,11 @@ that definition.  Structs whose slots changed are skipped with a message."
                 (run-with-idle-timer sly-sync-marks-idle-delay t #'sly-sync-marks--idle)))
         (sly-sync-marks-refresh))
     (remove-hook 'after-save-hook #'sly-sync-marks-refresh t)
+    (remove-hook 'context-menu-functions #'sly-sync-marks-context-menu t)
     (sly-sync-marks--finish)
-    (sly-sync-marks--clear)))
+    (sly-sync-marks--clear)
+    (unless (sly-sync-marks--mode-in-use-p)
+      (sly-sync-marks--remove-global))))
 
 (provide 'sly-sync-marks)
 ;;; sly-sync-marks.el ends here
