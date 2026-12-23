@@ -1,0 +1,122 @@
+#+TITLE: branch-review
+#+OPTIONS: toc:2 num:nil
+
+Emacs-native workflow for reviewing GitHub pull requests and local AI-agent branches using Magit/Forge, Org (=review.org=), =diff-hl=, =agent-shell=, and =gh=.
+
+* Design principles
+
+- *Emacs-native:* review notes live in a per-worktree =review.org= (git-ignored via =.git/info/exclude=), navigated with =M-g n= / =M-g p= (=next-error=), captured with =org-capture=, and dispatched via =C-c C-c= or =transient=.
+- *No window hijacking:* the agent writes directly to =review.org= on disk; context flows user → agent via =agent-shell-insert= with =:no-focus t=.
+- *Safe single-file collaboration:* =branch-review-org-mode= disables =auto-revert-mode= and uses turn-based =read-only-mode= when an agent pass is running, syncing disk changes cleanly with =replace-region-contents= (preserving Org folds, undo, and point) and queuing captures made mid-turn.
+- *Pure core, effectful edges:* parsing, formatting, diff validation, shell resolution, and re-anchoring are pure functions covered by ERT tests.
+
+* Setup
+
+** Emacs configuration
+:PROPERTIES:
+:ID:       e894c9bb-ff23-4bfb-aa2f-64bc23353875
+:END:
+
+No global keybindings or =org-capture-templates= entries are installed automatically. Add to =init.el= and bind whichever keys you prefer:
+
+#+begin_src emacs-lisp
+(use-package branch-review-blame
+  :load-path "lisp/branch-review/"
+  :commands (branch-review-blame-mode
+             global-branch-review-blame-mode
+             branch-review-set-base)
+  :bind (:map vc-prefix-map ("B" . branch-review-blame-mode)))
+
+(use-package branch-review-diff-hl
+  :load-path "lisp/branch-review/"
+  :config (branch-review-diff-hl-mode))
+
+(use-package branch-review-org
+  :load-path "lisp/branch-review/"
+  :commands (branch-review-org-open
+             branch-review-org-capture
+             branch-review-org-next-finding
+             branch-review-org-prev-finding
+             branch-review-org-mode)
+  :bind ( :map vc-prefix-map ("o" . branch-review-org-open)
+          :map vc-prefix-map ("c" . branch-review-org-capture)
+          :map branch-review-org-mode-map ("C-c d")))
+
+(use-package branch-review-agent
+  :load-path "lisp/branch-review/"
+  :commands (branch-review-org-dispatch
+             branch-review-org-send
+             branch-review-org-set-shell))
+
+(use-package branch-review-github
+  :load-path "lisp/branch-review/"
+  :commands (branch-review-github-post-review))
+
+(use-package branch-review-reanchor
+  :load-path "lisp/branch-review/"
+  :commands (branch-review-reanchor-buffer))
+#+end_src
+
+** Agent skill
+
+The bundled skill lives at =skills/branch-review/SKILL.md=. Symlink it into your agent's skills directory:
+
+#+begin_src sh
+ln -s ~/.emacs.d/lisp/branch-review/skills/branch-review ~/.copilot/skills/branch-review
+ln -s ~/.emacs.d/lisp/branch-review/skills/branch-review ~/.claude/skills/branch-review
+#+end_src
+
+* Typical workflow
+
+1. *Start a review:* on a PR or feature branch, invoke =/branch-review= in =agent-shell=. If =review.org= does not exist yet, the skill calls =(branch-review-org-open "<worktree-root>")= via =emacsclient= (without changing your windows) to scaffold it and add =/review.org= to =.git/info/exclude=, then writes =* Overview=, =* Tour=, =* Findings=, and =* Review summary=.
+2. *Inspect changes:*
+   - Open =review.org= with =M-x branch-review-org-open= (asserts that =#+PROPERTY: BRANCH= matches the current branch).
+   - Step through anchored findings with =M-g n= / =M-g p= (or =branch-review-org-next-finding= / =prev-finding=).
+   - Toggle live branch blame annotations with =C-x v B= (=branch-review-blame-mode=); =branch-review-diff-hl-mode= keeps fringe indicators anchored to the branch fork point (or Forge PR base).
+3. *Capture your own findings:* from any source buffer (point or region) or Magit diff hunk, run =M-x branch-review-org-capture=. It pre-fills =:FILE:=, =:LINE:=, =:SIDE:= (=LEFT=/=RIGHT=), =:COMMIT:=, =:ANCHOR:=, and the =file:= link in a standard =org-capture= buffer (=C-c C-c= to file, =C-c C-k= to abort).
+4. *Triage & iterate with the agent:* in =review.org=, move findings through =TODO → DISCUSS → ACCEPTED | REJECTED POSTED=, then press =C-c C-c= (DWIM) or open =M-x branch-review-org-dispatch=:
+   - =d= (=branch-review-org-send-finding=): send the finding at point to the agent for a =:BY: agent= reply sub-heading.
+   - =p= (=branch-review-org-send-pass=): ask the agent to reply to all =DISCUSS= items and new user findings (headings without =:BY: agent=).
+   - =a= (=branch-review-org-post-to-agent=): send all =ACCEPTED= findings to the agent to implement (local branch review) and mark them =POSTED=.
+   - =g= (=branch-review-github-post-review=): validate =ACCEPTED= anchors against =gh pr diff=, check for an existing pending review, and create a *PENDING* GitHub review (omitting =event=) so you can do a final check before submitting.
+   - =s= (=branch-review-org-set-shell=): switch the linked =agent-shell= buffer for this =review.org=.
+5. *After new pushes:* run =M-x branch-review-reanchor-buffer= to locate moved =:ANCHOR:= snippets, update =:LINE:= and live =file:= links, and refresh =#+PROPERTY: HEAD=.
+
+* =review.org= conventions
+
+- *States:* =#+TODO: TODO DISCUSS ACCEPTED | REJECTED POSTED=.
+- *PR vs. local branch:* =#+PROPERTY: PR <num>= is set only for PR branches. When omitted, DWIM =C-c C-c= routes =ACCEPTED= findings to the agent (=branch-review-org-post-to-agent=); when present, it routes them to =branch-review-github-post-review=.
+- *Authorship:* agent-written headings carry =:BY: agent=; user headings omit =:BY:=. The agent never rewrites user headings or changes TODO states.
+- *Commits:* =* Commits= is auto-seeded from =git log --reverse <base>..HEAD= with =orgit-rev= links (=C-c C-o= opens =magit-show-commit=; =C-c C-c= on a commit heading sends that commit + your notes to the agent for a =***= =:BY: agent= reply).
+- *Links:*
+  - Live branch code uses plain =[[file:REL::LINE][label]]=.
+  - Deleted/replaced code on base uses =[[orgit-blob:REPO::BASE-SHA/REL#N-M][label]]=.
+  - PR and ticket links use =orgit-topic:= paired with a web URL.
+- *Turn locking:* sending a command saves =review.org=, enables =read-only-mode= with a header-line banner, and subscribes to =agent-shell= (=turn-complete=, =error=, =clean-up=). Press =C-x C-q= at any time to reclaim early; if both disk and buffer changed, =branch-review-org= warns instead of clobbering.
+
+* Modules
+
+| File | Responsibility |
+|------+----------------|
+| =branch-review-core.el= | Pure blame porcelain parser and chunk grouping |
+| =branch-review-git.el= | Base resolution (Forge PR base, fork point, pre-merge) and async =git blame= |
+| =branch-review-blame.el= | Live branch blame overlays, eldoc, and chunk navigation |
+| =branch-review-diff-hl.el= | =diff-hl= reference synced to branch base |
+| =branch-review-org.el= | =review.org= minor mode, turn locking, =org-capture=, =next-error= |
+| =branch-review-agent.el= | Finding parser, prompt builder, multi-shell resolver, DWIM =C-c C-c=, =transient= |
+| =branch-review-github.el= | Diff-validated pending GitHub review builder and =gh= CLI posting |
+| =branch-review-reanchor.el= | Anchor-based line/link/=HEAD= re-anchoring after new pushes |
+| =skills/branch-review/SKILL.md= | Bundled agent review skill |
+
+* Running tests
+
+Run the ERT suite against your running Emacs server via =emacsclient=:
+
+#+begin_src sh
+emacsclient --eval '
+(let ((load-path (cons (expand-file-name "~/.emacs.d/lisp/branch-review") load-path))
+      (inhibit-interaction t))
+  (dolist (f (directory-files (car load-path) t "-test\\.el$"))
+    (load f nil t))
+  (ert-run-tests-batch "^branch-review-\\(org\\|agent\\|github\\|reanchor\\)-"))'
+#+end_src
