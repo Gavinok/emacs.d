@@ -27,6 +27,8 @@
 
 ;;;; Fake connection
 
+(defvar sly-flymake-test--conn nil "The fake connection process.")
+
 (defvar sly-flymake-test--requests nil
   "Requests sent, newest first: (FORM PACKAGE THREAD CONTINUATION).")
 
@@ -43,9 +45,11 @@
   "Run BODY as if connected to a Lisp that answers only when told to."
   (declare (indent 0))
   `(let ((sly-flymake-test--requests nil)
-         (sly-flymake-timeout nil))
+         (sly-flymake-timeout nil)
+         (sly-flymake-test--conn (make-pipe-process :name "slyfly-fake" :noquery t)))
      (sly-flymake-test--no-prompts
      (cl-letf (((symbol-function 'sly-flymake--backend) (lambda () 'sly))
+               ((symbol-function 'sly-flymake--connection) (lambda () sly-flymake-test--conn))
                ((symbol-function 'sly-current-package) (lambda () nil))
                ((symbol-function 'sly-dispatch-event)
                 (lambda (event &rest _)
@@ -53,7 +57,8 @@
                     (`(:emacs-rex ,form ,package ,thread ,k)
                      (push (list form package thread k) sly-flymake-test--requests))
                     (_ (error "Unexpected event %S" event))))))
-       ,@body))))
+       (unwind-protect (progn ,@body)
+         (delete-process sly-flymake-test--conn))))))
 
 (defun sly-flymake-test--answer (reply &optional request)
   "Answer REQUEST (default: the newest) with REPLY, e.g. (:ok VALUE)."
@@ -256,12 +261,13 @@
 (ert-deftest sly-flymake-test-remote-forms-intern-nothing-in-user-package ()
   "Every symbol sent is package-qualified or a keyword."
   (let ((sly-flymake-fasl-directory "/tmp/x/"))
+   (cl-letf (((symbol-function 'sly-flymake--connection) (lambda () nil)))
     (dolist (form (list (sly-flymake--form "(foo)" "CL-USER" t)
                         (sly-flymake--set-notes-form)))
       (dolist (sym (flatten-tree form))
         (when (and (symbolp sym) sym)
           (should (or (keywordp sym) (eq sym 'quote)
-                      (string-match-p ":" (symbol-name sym)))))))))
+                      (string-match-p ":" (symbol-name sym))))))))))
 
 ;;;; sly-sync-marks
 
@@ -321,7 +327,9 @@ WRAPPER, a format string with one ~A, wraps the printed form."
      (skip-unless (executable-find "sbcl"))
      (let* ((sly-flymake-fasl-directory (make-temp-file "sly-flymake-fasl" t))
             (sly-flymake-report-notes nil))
-       (unwind-protect (progn ,@body)
+       ;; No connection: a live SLY in this Emacs must not make the form nil.
+       (unwind-protect (cl-letf (((symbol-function 'sly-flymake--connection) (lambda () nil)))
+                         ,@body)
          (delete-directory sly-flymake-fasl-directory t)))))
 
 (ert-deftest sly-flymake-test-sbcl-check-buffer ()
@@ -380,6 +388,55 @@ WRAPPER, a format string with one ~A, wraps the printed form."
                  (cl:serious-condition (cl-user::e)
                    (cl:list :failed (cl:princ-to-string cl-user::e)))))))
       (should (string-match-p "stack" (downcase (plist-get r :failed)))))))
+
+;;; Image macros: cache keys, opaque macros
+
+(defun sly-flymake-test--chk (text id &optional opaque)
+  "Lisp form calling CHECK-BUFFER on TEXT with buffer-id ID; OPAQUE is a macro list."
+  (let ((call (sly-flymake--remote-call "CHECK-BUFFER" text "CL-USER" :buffer-id id)))
+    (if opaque
+        `(cl:progv (cl:list (cl:find-symbol "*OPAQUE-MACROS*" "SLYNK-FLYMAKE"))
+             (cl:list ',opaque)
+           ,call)
+      call)))
+
+(ert-deftest sly-flymake-test-sbcl-cache-ttl-and-macro-redefinition ()
+  "TTL is 1800; redefining an image macro recompiles forms that use it."
+  (sly-flymake-test--with-sbcl
+    (let* ((text "(defun f () (cl-user::mm))")
+           (r (sly-flymake-test--run-in-sbcl
+               `(cl:progn
+                 (cl:defmacro cl-user::mm () ''1)
+                 (cl:let* ((a ,(sly-flymake-test--chk text "b1"))
+                           (b ,(sly-flymake-test--chk text "b1"))
+                           (ttl (cl:symbol-value (cl:find-symbol "*CACHE-TTL*" "SLYNK-FLYMAKE")))
+                           (c (cl:progn (cl:eval '(cl:defmacro cl-user::mm () ''2))
+                                        ,(sly-flymake-test--chk text "b1"))))
+                   (cl:list ttl (cl:getf a :stats) (cl:getf b :stats) (cl:getf c :stats)))))))
+      (should (= (nth 0 r) 1800))
+      (should (= (plist-get (nth 1 r) :compiled) 1))
+      (should (= (plist-get (nth 2 r) :cached) 1))
+      (should (= (plist-get (nth 2 r) :compiled) 0))
+      (should (= (plist-get (nth 3 r) :compiled) 1))
+      (should (= (plist-get (nth 3 r) :cached) 0)))))
+
+(ert-deftest sly-flymake-test-sbcl-opaque-macros-not-expanded ()
+  "Macros in *OPAQUE-MACROS* are not expanded while checking."
+  (sly-flymake-test--with-sbcl
+    (let* ((text "(defun f () (cl-user::bad))")
+           (r (sly-flymake-test--run-in-sbcl
+               `(cl:progn
+                 (cl:defvar cl-user::*n* 0)
+                 (cl:defmacro cl-user::bad () (cl:incf cl-user::*n*) '(cl:car))
+                 (cl:let* ((a ,(sly-flymake-test--chk text "o1"))
+                           (na cl-user::*n*)
+                           (b ,(sly-flymake-test--chk text "o2" '(cl-user::bad)))
+                           (nb cl-user::*n*))
+                   (cl:list (cl:getf a :diagnostics) na (cl:getf b :diagnostics) nb))))))
+      (should (nth 0 r))
+      (should (> (nth 1 r) 0))
+      (should-not (nth 2 r))
+      (should (= (nth 3 r) (nth 1 r))))))
 
 ;;;; Inlay hints (sly-sync-marks display)
 
@@ -733,6 +790,35 @@ Hidden marks are reset."
     (should (memq #'sly-sync-marks-embark-target embark-target-finders))
     (should (eq (cdr (assq 'sly-sync-form embark-keymap-alist)) 'sly-sync-marks-embark-map))))
 
+(ert-deftest sly-flymake-test-undefine-symbol ()
+  ;; Embark target: any symbol, only in SLY buffers.
+  (with-temp-buffer                     ; fundamental-mode: not a SLY buffer
+    (insert "(mapcar f xs)")
+    (goto-char 3)
+    (should-not (sly-sync-marks-embark-symbol-target))
+    (lisp-mode)
+    (setq-local sly-editing-mode t)
+    (should (equal (sly-sync-marks-embark-symbol-target) '(sly-symbol "mapcar" 2 . 8))))
+  (should (eq (lookup-key sly-sync-marks-symbol-embark-map "U") #'sly-sync-marks-undefine))
+  ;; Kind picks the operation; both kinds asks which.
+  (let (evals undefined)
+    (cl-letf (((symbol-function 'sly-eval)
+               (lambda (form) (push form evals) (if (cdr evals) nil '("function" "variable"))))
+              ((symbol-function 'completing-read) (lambda (&rest _) "variable"))
+              ((symbol-function 'yes-or-no-p) (lambda (_) t))
+              ((symbol-function 'sly-undefine-function) (lambda (n) (setq undefined n))))
+      (sly-sync-marks-undefine "foo")
+      (should-not undefined)
+      (should (string-match-p "makunbound" (prin1-to-string (car evals)))))
+    (setq evals nil)
+    (cl-letf (((symbol-function 'sly-eval) (lambda (_) '("macro")))
+              ((symbol-function 'yes-or-no-p) (lambda (_) t))
+              ((symbol-function 'sly-undefine-function) (lambda (n) (setq undefined n))))
+      (sly-sync-marks-undefine "bar")
+      (should (equal undefined "bar")))
+    (cl-letf (((symbol-function 'sly-eval) (lambda (_) nil)))
+      (should-error (sly-sync-marks-undefine "baz") :type 'user-error))))
+
 (ert-deftest sly-flymake-test-sync-act-choose ()
   (sly-flymake-test--with-marks "(defun f (x) x)" '((0 15 :edited "m" "edited"))
     (let (prompt coll)
@@ -863,6 +949,77 @@ Hidden marks are reset."
               (should (equal (plist-get r :text) "(defun slyfly-ls-f (x) (* x 2))"))
               (should (equal (plist-get r :origin) "ls.lisp"))))
         (delete-directory dir t)))))
+
+;;;; Remote Lisp (can't see Emacs files)
+
+(defun sly-flymake-test--copy-lisp-file ()
+  "A temp copy of the Lisp side; the caller deletes it."
+  (let ((f (make-temp-file "slynk-flymake" nil ".lisp")))
+    (copy-file sly-flymake-lisp-file f t)
+    f))
+
+(ert-deftest sly-flymake-test-load-form-sends-text-once-per-connection ()
+  (sly-flymake-test--with-fake-lisp
+    (let* ((sly-flymake-fasl-directory t)
+           (text (with-temp-buffer (insert-file-contents sly-flymake-lisp-file) (buffer-string)))
+           (form (sly-flymake--load-form sly-flymake-lisp-file "SLYNK-FLYMAKE")))
+      (should (member text (flatten-tree form)))
+      (should-not (member sly-flymake-lisp-file (flatten-tree form)))
+      (should-not (sly-flymake--load-form sly-flymake-lisp-file "SLYNK-FLYMAKE"))
+      ;; Another package is tracked separately.
+      (should (sly-flymake--load-form sly-flymake-lisp-file "OTHER"))
+      ;; A failed request means the Lisp may not have it: send again.
+      (sly-flymake--eval-async '(cl:+ 1 2) #'ignore)
+      (sly-flymake-test--answer '(:abort nil))
+      (should (sly-flymake--load-form sly-flymake-lisp-file "SLYNK-FLYMAKE")))))
+
+(ert-deftest sly-flymake-test-sbcl-load-form-without-emacs-file ()
+  "The Lisp can't see the file: the text in the form is enough."
+  (sly-flymake-test--with-sbcl
+    (let* ((copy (sly-flymake-test--copy-lisp-file))
+           (form (sly-flymake--load-form copy "SLYNK-FLYMAKE"))
+           (probe "(cl:progn ~A (cl:and (cl:find-package \"SLYNK-FLYMAKE\") t))"))
+      (delete-file copy)
+      (should-not (file-exists-p copy))
+      (should (eq t (sly-flymake-test--run-in-sbcl form probe)))
+      (should (string-match-p (format "\\`%s-[0-9a-f]\\{12\\}-.+\\.fasl\\'"
+                                      (file-name-base copy))
+                              (car (directory-files sly-flymake-fasl-directory nil "\\.fasl\\'")))))))
+
+(ert-deftest sly-flymake-test-sbcl-load-form-nil-directory-loads-text ()
+  (sly-flymake-test--with-sbcl
+    (let* ((sly-flymake-fasl-directory nil)
+           (form (sly-flymake--load-form sly-flymake-lisp-file "SLYNK-FLYMAKE"))
+           (probe "(cl:progn ~A (cl:and (cl:find-package \"SLYNK-FLYMAKE\") t))"))
+      (should (eq t (sly-flymake-test--run-in-sbcl form probe))))))
+
+(ert-deftest sly-flymake-test-filenames-use-sly-translation ()
+  (cl-letf (((symbol-function 'sly-flymake--backend) (lambda () 'sly))
+            ((symbol-function 'sly-to-lisp-filename) (lambda (f) (concat "/docker" f)))
+            ((symbol-function 'sly-from-lisp-filename)
+             (lambda (f) (string-remove-prefix "/docker" f))))
+    (should (equal (sly-flymake--lisp-filename "/home/u/x.lisp") "/docker/home/u/x.lisp"))
+    (should (equal (sly-flymake--emacs-filename "/docker/home/u/x.lisp") "/home/u/x.lisp")))
+  (cl-letf (((symbol-function 'sly-flymake--backend) (lambda () nil)))
+    (should (equal (sly-flymake--lisp-filename "/a/b") "/a/b"))
+    (should (equal (sly-flymake--emacs-filename "/a/b") "/a/b"))))
+
+(ert-deftest sly-flymake-test-sync-marks-sends-translated-file ()
+  (sly-flymake-test--with-fake-lisp
+    (cl-letf (((symbol-function 'sly-flymake--lisp-filename) (lambda (f) (concat "/docker" f))))
+      (sly-flymake-test--in-lisp-buffer "(defun f ())"
+        (setq-local sly-sync-marks-mode t)
+        (setq buffer-file-name "/home/u/x.lisp")
+        (unwind-protect (sly-sync-marks-refresh)
+          (setq buffer-file-name nil))
+        (should (member "/docker/home/u/x.lisp"
+                        (flatten-tree (car (car sly-flymake-test--requests)))))))))
+
+(ert-deftest sly-flymake-test-affected-loc-file-translates-without-buffer ()
+  (cl-letf (((symbol-function 'sly-flymake--emacs-filename) (lambda (f) (concat "/emacs" f))))
+    (should (equal (sly-affected-tests--loc-file '(:file "/x.lisp")) "/emacs/x.lisp"))
+    (should (equal (sly-affected-tests--loc-file '(:file "/x.lisp" :buffer "x.lisp")) "/x.lisp"))
+    (should-not (sly-affected-tests--loc-file '(:position 1)))))
 
 ;;;; Global cleanup
 

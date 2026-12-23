@@ -307,7 +307,7 @@ AFTER is non-nil when called after the change."
                 (run-at-time sly-flymake-timeout nil #'sly-sync-marks--timeout buf id)))
         (sly-flymake--eval-async
          (sly-flymake--remote-call "SYNC-STATUS" text (sly-flymake--initial-package)
-                                   :file (if buffer-file-name (expand-file-name buffer-file-name) 'cl:nil)
+                                   :file (if buffer-file-name (sly-flymake--lisp-filename buffer-file-name) 'cl:nil)
                                    :buffer (buffer-name))
          (lambda (result)
            (when (buffer-live-p buf)
@@ -416,6 +416,8 @@ that definition.  Structs whose slots changed are skipped with a message."
 (declare-function sly-who-calls "sly")
 (declare-function sly-who-macroexpands "sly")
 (declare-function sly-undefine-function "sly")
+(declare-function sly-eval "sly")
+(declare-function sly-read-symbol-name "sly")
 (declare-function sly-trace-dialog-toggle-trace "sly-trace-dialog")
 
 (defcustom sly-sync-marks-actions
@@ -429,7 +431,7 @@ that definition.  Structs whose slots changed are skipped with a message."
     ("Who calls"                 sly-sync-marks-action-who-calls      sly-sync-marks--callable-p)
     ("Describe"                  sly-sync-marks-action-describe       sly-sync-marks--loaded-p)
     ("Disassemble"               sly-sync-marks-action-disassemble    sly-sync-marks--loaded-function-p)
-    ("Undefine"                  sly-sync-marks-action-undefine       sly-sync-marks--loaded-callable-p)
+    ("Undefine"                  sly-sync-marks-action-undefine       sly-sync-marks--undefinable-p)
     ("Hide this mark"            sly-sync-marks-action-hide           always))
   "Actions offered for a definition: (LABEL COMMAND PREDICATE).
 PREDICATE is called with the form's overlay and decides whether the action is
@@ -477,6 +479,10 @@ That is the symbol, or the first one of a list name like DEFSTRUCT's
   (and (sly-sync-marks--function-p ov) (sly-sync-marks--loaded-p ov)))
 (defun sly-sync-marks--loaded-callable-p (ov)
   (and (sly-sync-marks--callable-p ov) (sly-sync-marks--loaded-p ov)))
+(defun sly-sync-marks--undefinable-p (ov)
+  (and (member (sly-sync-marks--ov-op ov)
+               '("defun" "defgeneric" "defmacro" "defvar" "defparameter"))
+       (sly-sync-marks--loaded-p ov)))
 
 ;;;;; Hidden marks
 
@@ -657,13 +663,37 @@ OV is the form's overlay, by default the one at point."
   (sly-disassemble-symbol (sly-sync-marks--name-or-error ov)))
 
 (defun sly-sync-marks-action-undefine (&optional ov)
-  "Remove the running function or macro from the image (fmakunbound).
+  "Remove the definition's function, macro or variable from the image.
 OV is the form's overlay, by default the one at point."
   (interactive)
   (setq ov (sly-sync-marks--ov-or-point ov))
-  (let ((name (sly-sync-marks--name-or-error ov)))
-    (when (yes-or-no-p (format "Undefine %s in the Lisp? " name))
-      (sly-undefine-function name))))
+  (sly-sync-marks-undefine (sly-sync-marks--name-or-error ov)))
+
+(defun sly-sync-marks-undefine (name)
+  "Remove NAME's function, macro or variable from the Lisp.
+Asks which when NAME is both, and confirms first.  A variable is made
+unbound, so re-evaluating its `defvar' sets it again."
+  (interactive (list (sly-read-symbol-name "Undefine: " t)))
+  (let* ((kinds (sly-eval
+                 `(cl:let ((cl-user::s (slynk::parse-symbol ,name)))
+                    (cl:when cl-user::s
+                      (cl:remove cl:nil
+                                 (cl:list (cl:and (cl:fboundp cl-user::s)
+                                                  (cl:if (cl:macro-function cl-user::s)
+                                                         "macro" "function"))
+                                          (cl:and (cl:boundp cl-user::s)
+                                                  (cl:not (cl:constantp cl-user::s))
+                                                  "variable")))))))
+         (kind (cond ((null kinds)
+                      (user-error "%s has no function, macro or variable in the Lisp" name))
+                     ((cdr kinds)
+                      (completing-read (format "Undefine %s as: " name) kinds nil t))
+                     (t (car kinds)))))
+    (when (yes-or-no-p (format "Undefine %s %s in the Lisp? " kind name))
+      (if (equal kind "variable")
+          (sly-eval `(cl:progn (cl:makunbound (slynk::parse-symbol ,name)) cl:nil))
+        (sly-undefine-function name))
+      (message "Undefined %s %s" kind name))))
 
 (defun sly-sync-marks-action-hide (&optional ov)
   "Hide this definition's mark until \\[universal-argument] \\[sly-sync-marks-act].
@@ -685,7 +715,7 @@ OV is the form's overlay, by default the one at point."
          (text (save-restriction (widen) (buffer-substring-no-properties (point-min) (point-max)))))
     (sly-flymake--eval-async
      (sly-flymake--remote-call "LOADED-SOURCE" text (sly-flymake--initial-package) (1- start)
-                               :file (if buffer-file-name (expand-file-name buffer-file-name) 'cl:nil)
+                               :file (if buffer-file-name (sly-flymake--lisp-filename buffer-file-name) 'cl:nil)
                                :buffer (buffer-name))
      (lambda (r)
        (cond ((plist-get r :failed) (message "Diff: %s" (plist-get r :failed)))
@@ -735,13 +765,39 @@ The header is the operator, name and lambda list."
     m)
   "Embark actions on a `sly-sync-form' target.")
 
+(defun sly-sync-marks-embark-symbol-target ()
+  "Target the Lisp symbol at point as `sly-symbol' in SLY buffers."
+  (when (or (bound-and-true-p sly-editing-mode) (derived-mode-p 'sly-mrepl-mode))
+    (let ((b (bounds-of-thing-at-point 'symbol)))
+      (when b
+        `(sly-symbol ,(buffer-substring-no-properties (car b) (cdr b)) . ,b)))))
+
+(defvar sly-sync-marks-symbol-embark-map
+  (let ((m (make-sparse-keymap)))
+    (define-key m "U" #'sly-sync-marks-undefine)
+    m)
+  "Embark actions on a `sly-symbol' target (any symbol in a SLY buffer).")
+
 (defvar embark-target-finders)
 (defvar embark-keymap-alist)
 (defvar embark-general-map)
+(defvar embark-identifier-map)
+(defvar embark-target-injection-hooks)
 (with-eval-after-load 'embark
   (set-keymap-parent sly-sync-marks-embark-map embark-general-map)
+  (set-keymap-parent sly-sync-marks-symbol-embark-map embark-identifier-map)
+  ;; Added first, so the definition target (added next) comes before it.
+  (add-to-list 'embark-target-finders #'sly-sync-marks-embark-symbol-target)
   (add-to-list 'embark-target-finders #'sly-sync-marks-embark-target)
-  (add-to-list 'embark-keymap-alist '(sly-sync-form . sly-sync-marks-embark-map)))
+  (add-to-list 'embark-keymap-alist '(sly-symbol . sly-sync-marks-symbol-embark-map))
+  (add-to-list 'embark-keymap-alist '(sly-sync-form . sly-sync-marks-embark-map))
+  ;; Definition actions find their form from point; any prompt they show
+  ;; (say, a confirmation) is not for the target, so Embark mustn't type it in.
+  (map-keymap (lambda (_key cmd)
+                (when (and (symbolp cmd) (string-prefix-p "sly-" (symbol-name cmd)))
+                  (add-to-list 'embark-target-injection-hooks
+                               (list cmd #'embark--ignore-target))))
+              sly-sync-marks-embark-map))
 
 ;;;; Commands and mode line
 

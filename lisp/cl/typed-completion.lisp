@@ -15,12 +15,12 @@
 ;;;;   - what the hole's value flows into: a type check (CAST) whose type
 ;;;;     is the expected type, or a call to a user function, or a return.
 
-(require :sb-introspect)
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (require :sb-introspect))
 
 (defpackage #:typed-completion
   (:use #:cl)
-  (:export #:analyze #:completions #:types-at-point
-))
+  (:export #:analyze #:completions #:types-at-point #:uninstall))
 
 (in-package #:typed-completion)
 
@@ -227,6 +227,13 @@ read interned and that should be uninterned afterwards."
                                  (eq (first args) *probe-component*))
                             (throw 'probe-done nil)
                             (apply f args)))))
+
+(defun uninstall ()
+  "Remove the wrapper this file put around SBCL's IR2-CONVERT.
+Loading the file again puts it back."
+  (when (sb-int:encapsulated-p 'sb-c::ir2-convert 'typed-completion-stop)
+    (sb-int:unencapsulate 'sb-c::ir2-convert 'typed-completion-stop))
+  t)
 
 (defun probe-form (form)
   "Compile FORM (never run it) and return what the hole saw, or NIL."

@@ -64,12 +64,15 @@ A check that times out is reported as an error diagnostic on the first line
 waiting forever.  nil waits forever."
   :type '(choice (const :tag "Wait forever" nil) number))
 
-(defcustom sly-flymake-fasl-directory
-  (expand-file-name "sly-flymake/" (or (getenv "XDG_CACHE_HOME") "~/.cache"))
-  "Where the Lisp side is compiled to, so it loads fast in a new image.
-The path is used by the Lisp process, so it must make sense there.
-nil loads the source file every time instead."
-  :type '(choice (const :tag "Load source" nil) directory))
+(defcustom sly-flymake-fasl-directory t
+  "Where the Lisp compiles its side to, so it loads fast in a new image.
+t means ~/.cache/sly-flymake/ in the Lisp's home directory.  A string is
+a directory as the Lisp process sees it (which differs from Emacs's view
+when the Lisp runs in Docker or on another host).  nil loads the source
+every time instead."
+  :type '(choice (const :tag "Lisp's ~/.cache/sly-flymake/" t)
+                 (const :tag "Load source" nil)
+                 (string :tag "Directory in the Lisp")))
 
 (defface sly-flymake-hole
   '((t :inherit flymake-note :box (:line-width -1)))
@@ -96,6 +99,34 @@ nil loads the source file every time instead."
 (declare-function sly-current-package "sly")
 (declare-function slime-current-package "slime")
 (declare-function slime-lisp-package "slime")
+(declare-function sly-current-connection "sly")
+(declare-function slime-current-connection "slime")
+(declare-function sly-to-lisp-filename "sly")
+(declare-function sly-from-lisp-filename "sly")
+(declare-function slime-to-lisp-filename "slime")
+(declare-function slime-from-lisp-filename "slime")
+
+(defun sly-flymake--connection ()
+  (pcase (sly-flymake--backend)
+    ('sly (sly-current-connection))
+    ('slime (slime-current-connection))))
+
+;; File names cross through SLY's translations (`sly-filename-translations',
+;; TRAMP), so they work when the Lisp runs in Docker or on another host.
+(defun sly-flymake--lisp-filename (file)
+  "FILE (an Emacs file name) as the Lisp sees it."
+  (let ((f (expand-file-name file)))
+    (pcase (sly-flymake--backend)
+      ('sly (sly-to-lisp-filename f))
+      ('slime (slime-to-lisp-filename f))
+      (_ f))))
+
+(defun sly-flymake--emacs-filename (file)
+  "FILE (a file name from the Lisp) as Emacs sees it."
+  (pcase (sly-flymake--backend)
+    ('sly (sly-from-lisp-filename file))
+    ('slime (slime-from-lisp-filename file))
+    (_ file)))
 
 (defun sly-flymake--eval-async (form cont)
   "Evaluate FORM in the connected Lisp, in a fresh worker thread, then call CONT.
@@ -103,15 +134,19 @@ Unlike `sly-eval-async', CONT is called on every outcome: with the value
 when the Lisp returns one, and with (:failed MESSAGE) when the request is
 aborted (say, from the debugger) or there is no connection.  So a caller
 that marks a request in flight can always clear the mark."
-  (let ((k (lambda (reply)
-             (funcall cont
-                      (pcase reply
+  (let* ((conn (sly-flymake--connection))
+         (k (lambda (reply)
+             (let ((v (pcase reply
                         (`(:ok ,value) value)
                         (`(:abort ,condition)
                          (list :failed (format "The Lisp aborted the request%s"
                                                (if (member condition '(nil "nil" "NIL")) ""
                                                  (format ": %s" condition)))))
-                        (_ (list :failed (format "Unexpected reply from the Lisp: %S" reply))))))))
+                        (_ (list :failed (format "Unexpected reply from the Lisp: %S" reply))))))
+               ;; A failure may mean the Lisp side never loaded: send it again.
+               (when (and conn (eq (car-safe v) :failed))
+                 (process-put conn 'sly-flymake-sent nil))
+               (funcall cont v)))))
     (pcase (sly-flymake--backend)
       ;; Thread t: a new worker, so a busy REPL thread doesn't hold up checks.
       ('sly (sly-dispatch-event (list :emacs-rex form (sly-current-package) t k)))
@@ -133,41 +168,51 @@ that marks a request in flight can always clear the mark."
 ;; every symbol in them is package-qualified: nothing gets interned into the
 ;; user's packages.
 
+;; The Lisp side goes over the connection as text, so the Lisp needn't see
+;; Emacs's files.  It is sent once per connection (and again after a failed
+;; request), since it is tens of kilobytes.
 (defun sly-flymake--load-form (file package)
   "A form that loads FILE into the Lisp unless PACKAGE (a string) exists.
-With `sly-flymake-fasl-directory' set, FILE is compiled once to a fasl there
-and the fasl is loaded; if that fails for any reason, FILE is loaded as source."
-  (let ((src (expand-file-name file))
-        (dir (and sly-flymake-fasl-directory
-                  (file-name-as-directory (expand-file-name sly-flymake-fasl-directory)))))
-    `(cl:unless (cl:find-package ,package)
-       ,(if (not dir)
-            `(cl:load ,src)
-          `(cl:let* ((cl-user::src (cl:pathname ,src))
-                     (cl-user::fasl
-                      (cl:merge-pathnames
-                       (cl:concatenate 'cl:string
-                                       ,(file-name-base src) "-"
-                                       (cl:remove-if-not (cl:function cl:alphanumericp)
-                                                         (cl:lisp-implementation-version))
-                                       ".fasl")
-                       (cl:pathname ,dir))))
-             (cl:handler-case
-                 (cl:progn
-                   (cl:unless (cl:and (cl:probe-file cl-user::fasl)
-                                      (cl:>= (cl:file-write-date cl-user::fasl)
-                                             (cl:file-write-date cl-user::src)))
-                     (cl:ensure-directories-exist cl-user::fasl)
-                     (cl:let ((cl:*standard-output* (cl:make-broadcast-stream))
-                              (cl:*error-output* (cl:make-broadcast-stream)))
-                       (cl:multiple-value-bind (cl-user::out cl-user::warnings-p cl-user::failure-p)
-                           (cl:compile-file cl-user::src :output-file cl-user::fasl)
-                         (cl:declare (cl:ignore cl-user::warnings-p))
-                         (cl:when (cl:or (cl:null cl-user::out) cl-user::failure-p)
-                           (cl:ignore-errors (cl:delete-file cl-user::fasl))
-                           (cl:error "Compile-file failed")))))
-                   (cl:load cl-user::fasl))
-               (cl:error () (cl:load cl-user::src))))))))
+FILE's text is sent; with `sly-flymake-fasl-directory', the Lisp compiles
+it once to a fasl there, named by a hash of the text, and if that fails
+loads the text as source.  Return nil when this connection already got it."
+  (let ((conn (sly-flymake--connection)))
+    (unless (and conn (member package (process-get conn 'sly-flymake-sent)))
+      (when conn (process-put conn 'sly-flymake-sent
+                              (cons package (process-get conn 'sly-flymake-sent))))
+      (let* ((text (with-temp-buffer (insert-file-contents file) (buffer-string)))
+             (dir sly-flymake-fasl-directory)
+             (name (format "%s-%s-" (file-name-base file)
+                           (substring (secure-hash 'sha1 text) 0 12)))
+             (load-text `(cl:with-input-from-string (cl-user::s cl-user::text)
+                           (cl:load cl-user::s))))
+        `(cl:unless (cl:find-package ,package)
+           (cl:let ((cl-user::text ,text))
+             ,(if (not dir)
+                  load-text
+                `(cl:handler-case
+                     (cl:let* ((cl-user::fasl
+                                (cl:merge-pathnames
+                                 (cl:concatenate 'cl:string ,name
+                                                 (cl:remove-if-not (cl:function cl:alphanumericp)
+                                                                   (cl:lisp-implementation-version))
+                                                 ".fasl")
+                                 ,(if (stringp dir)
+                                      `(cl:pathname ,(file-name-as-directory dir))
+                                    '(cl:merge-pathnames ".cache/sly-flymake/"
+                                                         (cl:user-homedir-pathname)))))
+                               (cl-user::src (cl:make-pathname :type "lisp" :defaults cl-user::fasl)))
+                       (cl:unless (cl:probe-file cl-user::fasl)
+                         (cl:ensure-directories-exist cl-user::fasl)
+                         (cl:with-open-file (cl-user::out cl-user::src :direction :output
+                                                          :if-exists :supersede)
+                           (cl:write-string cl-user::text cl-user::out))
+                         (cl:let ((cl:*standard-output* (cl:make-broadcast-stream))
+                                  (cl:*error-output* (cl:make-broadcast-stream)))
+                           (cl:unless (cl:compile-file cl-user::src :output-file cl-user::fasl)
+                             (cl:error "Compile-file failed"))))
+                       (cl:load cl-user::fasl))
+                   (cl:error () ,load-text)))))))))
 
 (defun sly-flymake--remote-call (function &rest args)
   "Return a form that loads the Lisp side if needed, then calls FUNCTION.
@@ -183,11 +228,10 @@ debugger: that covers errors, stack and heap exhaustion (any
                 (cl:progn
                   ,(sly-flymake--load-form sly-flymake-lisp-file "SLYNK-FLYMAKE")
                   ,@(when holes
-                      `((cl:unless (cl:find-package "SLYNK-TYPED-HOLES")
-                          (cl:load ,(expand-file-name holes)))))
+                      (list (sly-flymake--load-form holes "SLYNK-TYPED-HOLES")))
                   (cl:funcall (cl:or (cl:find-symbol ,function "SLYNK-FLYMAKE")
                                      (cl:error "SLYNK-FLYMAKE has no function ~A; is ~A out of date?"
-                                               ,function ,(expand-file-name sly-flymake-lisp-file)))
+                                               ,function ,(file-name-nondirectory sly-flymake-lisp-file)))
                               ,@args)))
        (cl:serious-condition (cl-user::e)
          (cl:list :failed (cl:or (cl:ignore-errors (cl:princ-to-string cl-user::e))

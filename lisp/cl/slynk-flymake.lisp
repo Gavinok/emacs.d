@@ -24,7 +24,7 @@
 
 (defpackage #:slynk-flymake
   (:use #:cl)
-  (:export #:check-buffer #:clear-cache #:*report-notes* #:*use-typed-holes*
+  (:export #:check-buffer #:clear-cache #:*report-notes* #:*use-typed-holes* #:*opaque-macros*
            #:sync-status #:loaded-source))
 
 (in-package #:slynk-flymake)
@@ -34,7 +34,14 @@
   "Ask slynk-typed-holes:hole-info about each hole when that package is loaded.")
 (defvar *lock* (sb-thread:make-mutex :name "slynk-flymake"))
 (defvar *cache* (make-hash-table :test 'equal) "buffer-id -> (time . table)")
-(defparameter *cache-ttl* 120 "Seconds a buffer's cache lives without a check.")
+(defparameter *cache-ttl* 1800 "Seconds a buffer's cache lives without a check.")
+(defvar *opaque-macros* '()
+  "Macros never expanded while checking (like rust-analyzer's procMacro.ignored).
+For macros that are slow or have side effects.  A call to one checks as an
+unknown value, so nothing inside it is checked.")
+(defvar *macro-ids* (make-hash-table :test 'eq :weakness :key)
+  "Macro function -> serial number, so cache keys change when a macro is redefined.")
+(defvar *macro-counter* 0)
 
 (declaim (notinline %opaque))
 (defun %opaque (&rest args) (declare (ignore args)) nil)
@@ -441,6 +448,9 @@ Second value is true when no such package exists and CL-USER is used instead."
          (macros (remove-if-not mentioned (ctx-macros ctx) :key #'car)))
     ;; Names used inside the expansions of buffer macros count too.
     (dolist (m macros) (symbols-in (cddr m) syms))
+    (dolist (name *opaque-macros*)
+      (when (and (funcall mentioned name) (not (assoc name macros)))
+        (push `(,name (&rest args) (declare (ignore args)) '(%opaque)) macros)))
     (let ((stubs '()) (stub-names '()) (ftypes '())
           (declared-ftype (make-hash-table :test 'equal)))
       (dolist (d (ctx-declares ctx))
@@ -539,9 +549,9 @@ Second value is true when no such package exists and CL-USER is used instead."
              (or best default)))
           (t default))))
 
-(defun tree-contains (tree x)
+(defun tree-contains-p (tree x)
   (or (eq tree x)
-      (and (consp tree) (or (tree-contains (car tree) x) (tree-contains (cdr tree) x)))))
+      (and (consp tree) (or (tree-contains-p (car tree) x) (tree-contains-p (cdr tree) x)))))
 
 (defun normalize-arg (a)
   (if (typep a 'sb-kernel:ctype) (ignore-errors (sb-kernel:type-specifier a)) a))
@@ -551,12 +561,12 @@ Second value is true when no such package exists and CL-USER is used instead."
   (when (typep c 'simple-condition)
     (let ((args (mapcar #'normalize-arg (ignore-errors (simple-condition-format-arguments c)))))
       (loop for h being the hash-values of *holes*
-            when (some (lambda (a) (tree-contains a (hole-marker h))) args)
+            when (some (lambda (a) (tree-contains-p a (hole-marker h))) args)
               return (values h
                              (car (last (remove-if-not
                                          (lambda (a)
                                            (and (or (symbolp a) (consp a)) a
-                                                (not (tree-contains a (hole-marker h)))
+                                                (not (tree-contains-p a (hole-marker h)))
                                                 (ignore-errors (sb-ext:valid-type-specifier-p a))))
                                          args))))))))
 
@@ -751,7 +761,14 @@ condition names."
 (defun context-key (tl macros consts stubs declares)
   (let ((*package* (tl-scratch tl)) (*print-pretty* nil) (*print-circle* t) (*print-readably* nil))
     (prin1-to-string (list (target-name (tl-target tl)) macros consts
-                           (mapcar (lambda (s) (list (first s) (second s))) stubs) declares))))
+                           (mapcar (lambda (s) (list (first s) (second s))) stubs) declares
+                           ;; Macros from the image: recheck when one is redefined.
+                           (loop for s being the hash-keys of (symbols-in (tl-form tl))
+                                 for fn = (macro-function s)
+                                 when fn
+                                   collect (cons s (or (gethash fn *macro-ids*)
+                                                       (setf (gethash fn *macro-ids*)
+                                                             (incf *macro-counter*)))))))))
 
 (defun check-buffer (text package-name &key buffer-id clear-cache repl)
   (sb-thread:with-recursive-lock (*lock*)
@@ -836,6 +853,11 @@ condition names."
                                    (nreverse diags)))))
         (dolist (e scratch) (ignore-errors (delete-package (cdr e)))))
       (when buffer-id (setf (gethash buffer-id *cache*) (cons now new)))
+      ;; Forget buffers not checked lately (closed, or idle), so the cache
+      ;; doesn't grow for as long as the image lives.
+      (loop for k being the hash-keys of *cache* using (hash-value e)
+            when (>= (- now (car e)) *cache-ttl*) collect k into stale
+            finally (dolist (k stale) (remhash k *cache*)))
       (list :diagnostics diags
             :stats (list :forms ntls :compiled compiled :cached cached
                          :ms (round (* 1000 (- (get-internal-real-time) t0)) internal-time-units-per-second))))))
