@@ -820,7 +820,8 @@ checker expands them as the compile step does.  NIL if they don't compile."
                 (mapcar (lambda (h)
                           (if (eq (third h) :type)
                               (list (first h) (second h) :type (clean-scratch-names (fourth h)))
-                              (list (first h) (second h) (clean-scratch-names (third h)))))
+                              (list* (first h) (second h) (clean-scratch-names (third h))
+                                     (mapcar #'clean-scratch-names (cdddr h)))))
                         hs))))))
 
 ;;;; ------------------------------------------------------------------

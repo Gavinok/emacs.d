@@ -85,14 +85,31 @@ the stdlib says T when it means 'depends', as GETHASH and AREF do."
   (let ((ty (sb-kernel:single-value-type vt)))
     (if (eq ty +t+) (dyn) ty)))
 
+(defvar *spelling* :message
+  ":MESSAGE spells an array index (AND FIXNUM UNSIGNED-BYTE), close and
+standard; :HINT spells it FIXNUM, the type you'd declare for one.")
+
 (defun simplify-spec (spec)
-  "Spell the types SBCL derives the way a person would write them."
-  (cond ((equal spec `(mod ,array-dimension-limit)) :%index)
-        ((equal spec `(integer 0 (,array-dimension-limit))) :%index)
+  "Spell the types SBCL derives in standard CL, the way a person would
+write them, without SBCL's internal names."
+  (cond ((or (equal spec `(mod ,array-dimension-limit))
+             (equal spec `(integer 0 (,array-dimension-limit))))
+         (if (eq *spelling* :hint) 'fixnum '(and fixnum unsigned-byte)))
         ((and (consp spec) (eq (car spec) 'simple-array)
               (member (second spec) '(character base-char))
               (consp (third spec)) (null (cdr (third spec))))
          'simple-string)
+        ;; (or list (simple-array * (*)) sb-kernel:extended-sequence) and
+        ;; the like: SBCL's spelling of SEQUENCE
+        ((and (consp spec) (eq (car spec) 'or)
+              (member 'sb-kernel:extended-sequence spec))
+         (let ((rest (remove 'sb-kernel:extended-sequence (cdr spec))))
+           (if (and (member 'list rest)
+                    (some (lambda (x) (or (member x '(vector simple-vector))
+                                          (and (consp x) (member (car x) '(simple-array array vector)))))
+                          rest))
+               'sequence
+               (simplify-spec (if (cdr rest) (cons 'or rest) (car rest))))))
         ((consp spec) (mapcar #'simplify-spec spec))
         (t spec)))
 
@@ -101,12 +118,15 @@ the stdlib says T when it means 'depends', as GETHASH and AREF do."
         do (setf s (concatenate 'string (subseq s 0 p) new (subseq s (+ p (length old))))))
   s)
 
-(defun type-string (ty)
-  "A short, readable spelling of TY for messages and hints."
-  (let ((*print-case* :downcase) (*print-pretty* nil) (*print-length* 6) (*print-level* 4))
-    (replace-word (replace-word (prin1-to-string (subst :%dynamic 'dynamic (simplify-spec (show ty))))
-                                ":%index" "index")
+(defun type-string (ty &optional (spelling :message))
+  "A short, readable spelling of TY for messages, or with SPELLING :HINT
+for inlay hints."
+  (let ((*print-case* :downcase) (*print-pretty* nil) (*print-length* 6) (*print-level* 4)
+        (*spelling* spelling))
+    (replace-word (prin1-to-string (subst :%dynamic 'dynamic (simplify-spec (show ty))))
                   ":%dynamic" "dynamic")))
+
+(defun hint-type (ty) (type-string ty :hint))
 
 ;;; ------------------------------------------------------------------
 ;;; Settings and state
@@ -243,18 +263,6 @@ check happens inside), so read the structure description instead."
                   (sig-from-fun-type ft (if (and (symbolp name)
                                                  (eq (symbol-package name) (find-package :cl)))
                                             :stdlib :image)))))))
-
-(defun parameter-names (name sig)
-  "Names of NAME's required and optional parameters, for parameter hints."
-  (let ((ll (if (and sig (listp (sig-lambda-list sig)))
-                (sig-lambda-list sig)
-                (and (fboundp* name)
-                     (not (and (symbolp name) (macro-function name)))
-                     (ignore-errors (sb-introspect:function-lambda-list name))))))
-    (loop for p in ll
-          until (member p '(&rest &body &key &aux &allow-other-keys))
-          unless (member p lambda-list-keywords)
-            collect (let ((v (if (consp p) (car p) p))) (if (consp v) (second v) v)))))
 
 ;;; ------------------------------------------------------------------
 ;;; The walker. ENV is an alist of (var . (type . declared-type)).
@@ -501,7 +509,7 @@ ECASE and friends make: a test of the temporary is a test of the variable.")
         (let ((before (var-type v env)) (after (var-type v te)))
           (unless (or (same-type-p before after)
                       (and (dyn-p after) (eq (base after) +t+)))
-            (hint :narrow test v (type-string after))))))))
+            (hint :narrow test v (hint-type after))))))))
 
 (defvar *local-fns* '() "Names bound by FLET and LABELS around this form.")
 (defvar *blocks* '() "alist block-name -> list of result types")
@@ -547,7 +555,7 @@ what it proved: after (unless x (return)), X is not NIL."
               (check-arg ity decl (format nil "the initial value of ~(~a~)" var)
                          (if (consp b) (or (and (consp init) init) b) b)))
             (when (and (consp b) (user-form-p b) (not decl))
-              (hint :bind b var (type-string (if (member var mutated) (dyn) ity))))
+              (hint :bind b var (hint-type (if (member var mutated) (dyn) ity))))
             (setf new (bind new var
                             (cond (decl decl)
                                   ((member var mutated) (dyn))
@@ -733,11 +741,6 @@ whether any of them allows other keys."
                    (and (fboundp* name) (typep (fdefinition name) 'generic-function)
                         (sb-mop:generic-function-methods (fdefinition name))
                         (generic-sig (fdefinition name))))))
-      (when (and *collect* (user-form-p form) args)
-        (let ((names (parameter-names name sig)))
-          (loop for a in args for n in names
-                do (hint :arg a n form
-                         (and (symbolp name) (eq (symbol-package name) (find-package :cl)))))))
       (cond
         ((null sig)
          (when (and *report-undefined* (not (fboundp* name)) (not (equal name *where*)))
@@ -848,18 +851,19 @@ checker needs so that everyday code reads right."
           (sig-optional s) (nreverse (sig-optional s)))
     s))
 
-(defun signature-string (sig returns)
-  "Like (string &optional ? &key (:start index)) -> fixnum, with ? for
-an argument of unknown type."
-  (flet ((ty (x) (if (and (dyn-p x) (eq (base x) +t+)) "?" (type-string x))))
-    (format nil "(~{~a~^ ~}) -> ~a"
+(defun signature-string (name sig returns)
+  "The DECLAIM FTYPE you would write for NAME, with T for an argument of
+unknown type: (declaim (ftype (function (string &key (:start fixnum)) t) f))."
+  (flet ((ty (x) (if (and (dyn-p x) (eq (base x) +t+)) "t" (hint-type x))))
+    (format nil "(declaim (ftype (function (~{~a~^ ~}) ~a) ~a))"
             (append (mapcar #'ty (sig-required sig))
                     (and (sig-optional sig) (cons "&optional" (mapcar #'ty (sig-optional sig))))
                     (and (sig-rest sig) (not (sig-keyp sig)) (list "&rest" (ty (sig-rest sig))))
                     (and (sig-keyp sig)
                          (cons "&key" (mapcar (lambda (k) (format nil "(~(~s~) ~a)" (car k) (ty (cdr k))))
                                               (sig-keys sig)))))
-            (ty returns))))
+            (ty returns)
+            (let ((*print-case* :downcase)) (prin1-to-string name)))))
 
 (defun sig-equal (a b)
   (and a b
@@ -900,17 +904,14 @@ an argument of unknown type."
                        (format nil "the result of ~(~a~)" name)
                        (or (car (last rest)) form)))
           (hint :return form name
-                (type-string (if (and ft (not (dyn-p (from-values (sb-kernel:fun-type-returns ft)))))
+                (hint-type (if (and ft (not (dyn-p (from-values (sb-kernel:fun-type-returns ft)))))
                                  (from-values (sb-kernel:fun-type-returns ft))
                                  ret))
                 ll)
           (let ((new (lambda-list-sig ll decls ret)))
-            (when *collect*
-              (hint :signature form (signature-string
-                                     (if ft (sig-from-fun-type ft :declared) new)
-                                     (if (and ft (not (dyn-p (from-values (sb-kernel:fun-type-returns ft)))))
-                                         (from-values (sb-kernel:fun-type-returns ft))
-                                         ret))))
+            ;; A DEFUN with its own DECLAIM FTYPE needs no lens line.
+            (when (and *collect* (not ft))
+              (hint :signature form (signature-string name new ret)))
             (setf (gethash name *sigs*) new
                   (gethash name *forms*) form)
             ;; record who calls whom, for re-checking later
@@ -1057,7 +1058,8 @@ ITEMS: list of (FORM START END PACKAGE). RANGE-FN: cons -> (start . end) in
 TEXT, or NIL. Every DEFUN is checked against the others, so the order of
 definitions doesn't matter.
 Returns (values diagnostics hints): diagnostics are (start end severity
-message), hints are (position kind label) for inlay hints and
+message), hints are (position kind label) for inlay hints, with the
+variable's name after the label for :NARROW, and
 (start end :type label) for the type of each form."
   (let ((*sigs* (make-hash-table :test 'equal))
         (*forms* (make-hash-table :test 'equal))
@@ -1115,7 +1117,7 @@ message), hints are (position kind label) for inlay hints and
     (let ((r (and (consp form) (funcall range-fn form)))
           (*print-case* :downcase))
       (ecase kind
-        (:type (when r (list (car r) (cdr r) :type (type-string (first data)))))
+        (:type (when r (list (car r) (cdr r) :type (hint-type (first data)))))
         ;; after the variable's name in (VAR INIT)
         (:bind (when r
                  (let ((tok (find-token (first data) text (car r) (cdr r)))
@@ -1136,22 +1138,12 @@ message), hints are (position kind label) for inlay hints and
                                       (let ((p (search "()" text :start2 (car r) :end2 (cdr r))))
                                         (and p (+ p 2))))))
                          (when pos (list pos :return label)))))))
-        ;; before an argument: the parameter's name
-        ;; :ARG-CL for the standard library's functions, which people know
-        (:arg (let* ((name (first data)) (call (second data)) (cl (third data))
-                     (ar (form-range form call range-fn text)))
-                (when (and ar name (symbolp name)
-                           (not (eql (car ar) (car (funcall range-fn call))))
-                           ;; rust-analyzer's rule: no hint when the argument
-                           ;; already says it
-                           (not (and (symbolp form) (string-equal (symbol-name form) (symbol-name name)))))
-                  (list (car ar) (if cl :arg-cl :arg) (string-downcase (symbol-name name))))))
         ;; the whole signature, for a line above the DEFUN
         (:signature (when r (list (car r) :signature (first data))))
         ;; after a test: what it proves
+        ;; after a test: (POS :narrow TYPE VAR)
         (:narrow (when r
-                   (list (cdr r) :narrow
-                         (format nil "~a: ~a" (string-downcase (symbol-name (first data))) (second data)))))))))
+                   (list (cdr r) :narrow (second data) (string-downcase (symbol-name (first data))))))))))
 
 ;;; ------------------------------------------------------------------
 ;;; REPL use: check every DEFUN as SBCL macroexpands it, whether it came

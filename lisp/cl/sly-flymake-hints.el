@@ -11,7 +11,10 @@
 ;; check that sly-flymake already makes, so it costs no extra round trip.
 ;; M-x sly-flymake-inlay-hints-mode in a buffer that has `sly-flymake-mode'.
 ;;
-;; `sly-flymake-inlay-hints-style' picks one of the designs below.
+;; `sly-flymake-inlay-hints-style' picks one of the designs below.  Each
+;; sign means one thing: → for what a form returns, ∈ for the type of a
+;; variable (a CL type is a set of objects, which is what TYPEP tests).
+;; No colons, since `name:' reads as a package prefix or a keyword.
 ;; Taken from:
 ;;
 ;;   (defun total-width (points)
@@ -21,31 +24,33 @@
 ;;
 ;; `signatures' (the default): the result type after the lambda list.
 ;;
-;;   (defun total-width (points) → number
+;;   (defun label (p) → simple-string
 ;;
 ;; `bindings': that, and the type of each LET variable.
 ;;
-;;   (defun total-width (points) → number
-;;     (let ((sum: integer 0)
-;;           (name: simple-string (label (first points))))
+;;   (let ((sum 0)
+;;         (name ∈ simple-string (label (first points))))
 ;;
-;; `full': that, plus parameter names at calls to your own functions and
-;; what a test proves, as rust-analyzer does.
+;; `full': that, and what a test proves about a variable.
 ;;
-;;   (let ((name: simple-string (label p: (first points))))
-;;   (if (stringp x) ⇒ x: string
+;;   (if (stringp x) ⇒ x ∈ string
 ;;
-;; `lens': one line above each DEFUN with its whole signature, ? for an
-;; argument of unknown type.  Nothing is added inside the code.
+;; `lens': above each DEFUN that has no DECLAIM FTYPE, the one you would
+;; write, as a comment, with T for an argument of unknown type.  Nothing is
+;; added inside the code.
 ;;
-;;   ;; (?) → number
-;;   (defun total-width (points)
+;;   ;; (declaim (ftype (function (t) simple-string) label))
+;;   (defun label (p)
 ;;
 ;; `eldoc': nothing in the buffer; the echo area shows the type of the form
 ;; around point.
 ;;
 ;; With any style, `sly-flymake-hints-eldoc' adds that echo-area type, and
-;; `sly-flymake-type-at-point' says it on demand.
+;; `sly-flymake-type-at-point' says it on demand.  Hints that would say only
+;; `number' or `t' are left out (`sly-flymake-hints-hidden-types').  Where
+;; → and ∈ can't be shown, the hints fall back to -> and <type>
+;; (`sly-flymake-hints-ascii').  Parameter names at calls are not shown:
+;; SLY's arglist in the echo area already has them.
 ;;
 ;; Nothing is bound.  A command worth a key, with a suggestion next to
 ;; sly-sync-marks' C-c C-d C-s (SLY's C-c C-t is the trace dialog):
@@ -70,8 +75,8 @@
   :group 'sly-flymake)
 
 (defface sly-flymake-hint
-  '((t :inherit shadow :height 0.8))
-  "Face for inlay type hints.")
+  '((t :inherit shadow :slant italic :height 0.8))
+  "Face for inlay type hints: dim, so they don't read as code.")
 
 (defun sly-flymake-hints--set-and-redraw (symbol value)
   (set-default symbol value)
@@ -82,17 +87,24 @@
   "Which inlay hints to show.
 `signatures'  the result type after each DEFUN's lambda list
 `bindings'    that, and the type of each LET variable
-`full'        that, parameter names at calls to your own functions,
-              and what each test proves about a variable
-`lens'        a line above each DEFUN with its whole signature
+`full'        that, and what each test proves about a variable
+`lens'        above each DEFUN without one, the DECLAIM FTYPE you'd write
 `eldoc'       nothing inline: the type of the form at point in the echo area"
   :type '(choice (const signatures) (const bindings) (const full) (const lens) (const eldoc))
   :initialize #'custom-initialize-default
   :set #'sly-flymake-hints--set-and-redraw)
 
-(defcustom sly-flymake-hints-cl-parameters nil
-  "With the `full' style, also name the parameters of standard CL functions."
-  :type 'boolean
+(defcustom sly-flymake-hints-hidden-types '("number" "t" "dynamic")
+  "Types too vague to be worth a hint."
+  :type '(repeat string)
+  :initialize #'custom-initialize-default
+  :set #'sly-flymake-hints--set-and-redraw)
+
+(defcustom sly-flymake-hints-ascii 'auto
+  "Use -> and <type> instead of → and ∈.
+`auto' does so when the frame can't show ∈."
+  :type '(choice (const :tag "When ∈ can't be shown" auto)
+                 (const :tag "Always" t) (const :tag "Never" nil))
   :initialize #'custom-initialize-default
   :set #'sly-flymake-hints--set-and-redraw)
 
@@ -120,30 +132,37 @@ puts its label at the same spot.")
   (pcase sly-flymake-inlay-hints-style
     ('signatures '(:return))
     ('bindings '(:return :bind))
-    ('full (append '(:return :bind :arg :narrow)
-                   (and sly-flymake-hints-cl-parameters '(:arg-cl))))
+    ('full '(:return :bind :narrow))
     ('lens '(:signature))
     (_ nil)))
 
 (defun sly-flymake-hints--short (label)
   (truncate-string-to-width label sly-flymake-hints-max-length nil nil "…"))
 
-(defun sly-flymake-hints--text (kind label)
-  "The string shown for a hint of KIND with LABEL."
-  (let ((l (sly-flymake-hints--short (string-replace "->" "→" label))))
+(defun sly-flymake-hints--ascii-p ()
+  (pcase sly-flymake-hints-ascii
+    ('auto (not (and (char-displayable-p ?∈) (char-displayable-p ?→))))
+    (v v)))
+
+(defun sly-flymake-hints--text (kind label &optional var)
+  "The string shown for a hint of KIND with LABEL (VAR for :narrow)."
+  (let ((l (if (eq kind :signature) label (sly-flymake-hints--short label)))
+        (ascii (sly-flymake-hints--ascii-p)))
     (pcase kind
-      (:return (concat " → " l))
-      (:bind (concat ": " l))
-      ((or :arg :arg-cl) (concat l ": "))
-      (:narrow (concat " ⇒ " l))
+      (:return (concat (if ascii " -> " " → ") l))
+      (:bind (if ascii (concat " <" l ">") (concat " ∈ " l)))
+      (:narrow (if ascii (format " => %s <%s>" var l) (format " ⇒ %s ∈ %s" var l)))
       (:signature (concat ";; " l)))))
+
+(defun sly-flymake-hints--vague-p (label)
+  (member label sly-flymake-hints-hidden-types))
 
 (defun sly-flymake-hints--clear ()
   (mapc #'delete-overlay sly-flymake-hints--overlays)
   (setq sly-flymake-hints--overlays nil))
 
-(defun sly-flymake-hints--make (pos kind label)
-  (let* ((text (propertize (sly-flymake-hints--text kind label)
+(defun sly-flymake-hints--make (pos kind label &optional var)
+  (let* ((text (propertize (sly-flymake-hints--text kind label var)
                            'face 'sly-flymake-hint
                            'cursor 0))
          ov)
@@ -155,10 +174,8 @@ puts its label at the same spot.")
             (setq ov (make-overlay bol bol))
             (overlay-put ov 'before-string (concat (make-string col ?\s) text "\n"))))
       ;; Zero width, so the hint never hides or moves the text around it.
-      ;; A parameter name goes before its argument; anything else trails
-      ;; the token before it.
       (setq ov (make-overlay pos pos))
-      (overlay-put ov (if (memq kind '(:arg :arg-cl)) 'before-string 'after-string) text))
+      (overlay-put ov 'after-string text))
     (overlay-put ov 'priority sly-flymake-hints--priority)
     (overlay-put ov 'sly-hint-kind 'type)
     (overlay-put ov 'sly-flymake-hint kind)
@@ -174,15 +191,15 @@ puts its label at the same spot.")
         (widen)
         (dolist (h sly-flymake-hints--last)
           (pcase h
-            (`(,pos ,kind ,label)
-             (when (and (memq kind kinds) (<= (point-min) pos (point-max))
-                        ;; "dynamic" says nothing; leave it out.
+            (`(,pos ,kind ,label . ,more)
+             (when (and (memq kind kinds) (not (eq label :type))
+                        (<= (point-min) pos (point-max))
                         (not (and (memq kind '(:bind :return :narrow))
-                                  (string-match-p "\\`\\(?:[^:]*: \\)?dynamic\\'" label)))
+                                  (sly-flymake-hints--vague-p label)))
                         ;; One hint per kind and place.
                         (not (gethash (list pos kind) seen)))
                (puthash (list pos kind) t seen)
-               (sly-flymake-hints--make pos kind label)))))))))
+               (sly-flymake-hints--make pos kind label (car more))))))))))
 
 (defun sly-flymake-hints--receive (buffer hints)
   "Value of `sly-flymake-hints-function': HINTS arrived for BUFFER."
@@ -215,16 +232,18 @@ puts its label at the same spot.")
                   (goto-char start)
                   (buffer-substring-no-properties
                    start (min end (line-end-position) (+ start 40))))))
-      (format "%s%s : %s"
+      (format "%s%s %s %s"
               (propertize head 'face 'font-lock-function-name-face)
               (if (< (+ start (length head)) end) "…" "")
-              label))))
+              (if (sly-flymake-hints--ascii-p) "->" "→")
+              (if (equal label "dynamic") "type unknown" label)))))
 
 (defun sly-flymake-hints--eldoc (&rest _)
   "Eldoc function: the inferred type of the form around point."
   (when (and sly-flymake-hints-eldoc sly-flymake-hints--last)
     (let ((e (sly-flymake-hints--type-at (point))))
-      (when e (sly-flymake-hints--describe e)))))
+      (when (and e (not (sly-flymake-hints--vague-p (nth 2 e))))
+        (sly-flymake-hints--describe e)))))
 
 (defun sly-flymake-type-at-point ()
   "Say the inferred type of the form around point."

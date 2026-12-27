@@ -420,7 +420,7 @@ Positions point at the argument, and SBCL's own type warnings aren't repeated."
         (should (equal (substring text (nth 0 d) (nth 1 d)) "x"))
         (should (string-match-p "may not be number" (nth 3 d))))
       (should (cl-find-if (lambda (d) (and (eq (nth 2 d) :type-note)
-                                           (string-match-p "(length x) is index" (nth 3 d))))
+                                           (string-match-p "(length x) is (and fixnum unsigned-byte)" (nth 3 d))))
                           types))
       ;; (+ 1 "a"): SBCL's warning only.
       (should (= 1 (cl-count-if (lambda (d) (string-match-p "\"a\"" (substring text (nth 0 d) (nth 1 d))))
@@ -459,15 +459,21 @@ Positions point at the argument, and SBCL's own type warnings aren't repeated."
            (hints (plist-get with :hints)))
       (should-not (plist-member without :hints))
       ;; The result type goes right after the lambda list (s).
+      ;; Array indexes are spelled the way you'd declare them.
       (should (cl-find-if (lambda (h) (and (eq (nth 1 h) :return) (= (nth 0 h) 12)
-                                           (equal (nth 2 h) "index")))
+                                           (equal (nth 2 h) "fixnum")))
                           hints))
       ;; The binding's type goes after N.
       (should (cl-find-if (lambda (h) (and (eq (nth 1 h) :bind) (= (nth 0 h) 21)
-                                           (equal (nth 2 h) "index")))
+                                           (equal (nth 2 h) "fixnum")))
                           hints))
-      (should (cl-find-if (lambda (h) (and (eq (nth 1 h) :narrow) (equal (nth 2 h) "s: string")))
+      (should (cl-find-if (lambda (h) (and (eq (nth 1 h) :narrow) (equal (cddr h) '("string" "s"))))
                           hints))
+      ;; The lens line is the DECLAIM you'd write; parameter names aren't sent.
+      (should (cl-find-if (lambda (h) (and (eq (nth 1 h) :signature)
+                                           (equal (nth 2 h) "(declaim (ftype (function (t) fixnum) f))")))
+                          hints))
+      (should-not (cl-find-if (lambda (h) (memq (nth 1 h) '(:arg :arg-cl))) hints))
       (should (cl-find-if (lambda (h) (eq (nth 2 h) :type)) hints)))))
 
 (ert-deftest sly-flymake-test-type-severities-and-hint-positions ()
@@ -492,47 +498,63 @@ Positions point at the argument, and SBCL's own type warnings aren't repeated."
 
 (defconst sly-flymake-test--hint-data
   ;; As `sly-flymake--absolute-hints' gives them, for the text above.
-  '((1 :signature "(?) -> index") (13 :return "index") (24 :bind "index")
-    (39 :bind "dynamic") (43 :arg "x") (33 :arg-cl "sequence") (67 :narrow "s: string")
-    (16 72 :type "index") (25 35 :type "index") (56 67 :type "boolean")))
+  '((1 :signature "(declaim (ftype (function (t) fixnum) f))") (13 :return "fixnum")
+    (24 :bind "fixnum") (39 :bind "dynamic") (67 :narrow "string" "s")
+    (16 72 :type "fixnum") (25 35 :type "fixnum") (56 67 :type "boolean")))
 
 (defmacro sly-flymake-test--with-hints (style &rest body)
   (declare (indent 1))
   `(with-temp-buffer
      (insert sly-flymake-test--hint-text)
      (let ((sly-flymake-inlay-hints-style ,style)
-           (sly-flymake-hints-cl-parameters nil))
+           (sly-flymake-hints-ascii nil))
        (sly-flymake-inlay-hints-mode 1)
        (sly-flymake-hints--receive (current-buffer) sly-flymake-test--hint-data)
        ,@body)))
 
 (ert-deftest sly-flymake-test-hints-styles ()
-  "Each style draws its own hints, and none says \"dynamic\"."
+  "Each style draws its own hints; → for results, ∈ for variables, no colons."
   (sly-flymake-test--with-hints 'signatures
     (should (equal (sly-flymake-hints--render-text)
-                   "(defun f (s) → index\n  (let ((n (length s)) (m (g s)))\n    (if (stringp s) n m)))\n")))
+                   "(defun f (s) → fixnum\n  (let ((n (length s)) (m (g s)))\n    (if (stringp s) n m)))\n")))
   (sly-flymake-test--with-hints 'bindings
-    (should (string-match-p "((n: index (length s)) (m (g s)))" (sly-flymake-hints--render-text))))
+    ;; M is "dynamic": too vague, so no hint.
+    (should (string-match-p "((n ∈ fixnum (length s)) (m (g s)))" (sly-flymake-hints--render-text))))
   (sly-flymake-test--with-hints 'full
     (let ((text (sly-flymake-hints--render-text)))
-      (should (string-match-p "(g x: s)" text))
-      (should (string-match-p "(stringp s) ⇒ s: string" text))
-      ;; Standard CL functions' parameter names only on request.
-      (should-not (string-match-p "sequence:" text))))
+      (should (string-match-p "(stringp s) ⇒ s ∈ string" text))
+      (should-not (string-match-p "[a-z]: " text))))
   (sly-flymake-test--with-hints 'lens
-    (should (string-prefix-p ";; (?) → index\n(defun f (s)\n" (sly-flymake-hints--render-text))))
+    (should (string-prefix-p ";; (declaim (ftype (function (t) fixnum) f))\n(defun f (s)\n"
+                             (sly-flymake-hints--render-text))))
   (sly-flymake-test--with-hints 'eldoc
     (should-not sly-flymake-hints--overlays)
     (should (equal (sly-flymake-hints--render-text) sly-flymake-test--hint-text))))
+
+(ert-deftest sly-flymake-test-hints-ascii-and-vague ()
+  "The ASCII fallback, and no hint that says only number or t."
+  (sly-flymake-test--with-hints 'full
+    (setq sly-flymake-hints-ascii t)
+    (sly-flymake-hints--draw)
+    (let ((text (sly-flymake-hints--render-text)))
+      (should (string-match-p "(defun f (s) -> fixnum" text))
+      (should (string-match-p "(n <fixnum> (length s))" text))
+      (should (string-match-p "(stringp s) => s <string>" text))))
+  (with-temp-buffer
+    (insert sly-flymake-test--hint-text)
+    (let ((sly-flymake-inlay-hints-style 'bindings) (sly-flymake-hints-ascii nil))
+      (sly-flymake-inlay-hints-mode 1)
+      (sly-flymake-hints--receive (current-buffer) '((13 :return "number") (24 :bind "t")))
+      (should-not sly-flymake-hints--overlays))))
 
 (ert-deftest sly-flymake-test-hints-type-at-point ()
   "The echo area gets the smallest form around point."
   (sly-flymake-test--with-hints 'eldoc
     (goto-char 30)                      ; inside (length s)
-    (should (string-match-p "\\`(length s) : index\\'"
+    (should (string-match-p "\\`(length s) → fixnum\\'"
                             (substring-no-properties (sly-flymake-hints--eldoc))))
     (goto-char 60)                      ; inside (stringp s)
-    (should (string-match-p ": boolean\\'" (sly-flymake-hints--eldoc)))
+    (should (string-match-p "→ boolean\\'" (sly-flymake-hints--eldoc)))
     (goto-char 1)
     (should-not (sly-flymake-hints--eldoc))))
 

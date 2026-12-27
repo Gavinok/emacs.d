@@ -120,8 +120,9 @@ every time instead."
 
 (defvar-local sly-flymake-hints-function nil
   "When non-nil, each check also asks for type hints and calls this with
-the buffer and a list of hints, in buffer positions: (POS KIND LABEL), or
-(START END :type LABEL) for the type of the form there.  Set by
+the buffer and a list of hints, in buffer positions: (POS KIND LABEL),
+(POS :narrow TYPE VARIABLE), or (START END :type LABEL) for the type of
+the form there.  Set by
 `sly-flymake-inlay-hints-mode'.")
 
 (defvar-local sly-flymake--request 0)
@@ -393,9 +394,10 @@ BASE is the buffer position of character 0 of the text that was checked."
                       (`(,start ,end :type ,label)
                        (and (integerp start) (integerp end)
                             (list (min max (+ base start)) (min max (+ base end)) :type label)))
-                      (`(,pos ,kind ,label)
+                      (`(,pos ,kind ,label . ,more)
                        (and (integerp pos) (stringp label)
-                            (list (min max (+ base pos)) kind label)))))
+                            (cl-every #'stringp more)
+                            (cl-list* (min max (+ base pos)) kind label more)))))
                   (plist-get result :hints)))))
 
 ;;;; State of each buffer's checks
