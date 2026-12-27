@@ -107,6 +107,8 @@
                line keeps only the code (and any sync mark):
                  → simple-string
                  (defun label (p)
+               A DEFUN with a DECLAIM FTYPE gets no such line, since the
+               DECLAIM already says it.
 Hints inside the body (LET variables, tests) stay where they are."
   :type '(choice (const :tag "After the lambda list" end-of-line)
                  (const :tag "On a line above the DEFUN" above))
@@ -224,10 +226,14 @@ puts its label at the same spot.")
                         (<= (point-min) pos (point-max))
                         (not (and (memq kind '(:bind :return :narrow))
                                   (sly-flymake-hints--vague-p label)))
+                        ;; Above the DEFUN, a declared result would sit right
+                        ;; under the DECLAIM that already says it.
+                        (not (and (eq kind :return) (member "declared" more)
+                                  (eq sly-flymake-hints-placement 'above)))
                         ;; One hint per kind and place.
                         (not (gethash (list pos kind) seen)))
                (puthash (list pos kind) t seen)
-               (sly-flymake-hints--make pos kind label (car more))))))))))
+               (sly-flymake-hints--make pos kind label (and (eq kind :narrow) (car more)))))))))))
 
 (defun sly-flymake-hints--receive (buffer hints)
   "Value of `sly-flymake-hints-function': HINTS arrived for BUFFER."

@@ -907,7 +907,7 @@ unknown type: (declaim (ftype (function (string &key (:start fixnum)) t) f))."
                 (hint-type (if (and ft (not (dyn-p (from-values (sb-kernel:fun-type-returns ft)))))
                                  (from-values (sb-kernel:fun-type-returns ft))
                                  ret))
-                ll)
+                ll (and ft t))
           (let ((new (lambda-list-sig ll decls ret)))
             ;; A DEFUN with its own DECLAIM FTYPE needs no lens line.
             (when (and *collect* (not ft))
@@ -1130,14 +1130,15 @@ variable's name after the label for :NARROW, and
                      (when pos (list pos :bind (second data)))))))
         ;; after the lambda list of a DEFUN
         (:return (when r
-                   (destructuring-bind (name label ll) data
+                   (destructuring-bind (name label ll declared) data
                      (declare (ignore name))
                      (let ((llr (and (consp ll) (funcall range-fn ll))))
                        (let ((pos (or (and llr (cdr llr))
                                       ;; () reads as NIL, which has no range: find it
                                       (let ((p (search "()" text :start2 (car r) :end2 (cdr r))))
                                         (and p (+ p 2))))))
-                         (when pos (list pos :return label)))))))
+                         ;; "declared": the DEFUN has a DECLAIM FTYPE saying it
+                         (when pos (list* pos :return label (and declared (list "declared")))))))))
         ;; the whole signature, for a line above the DEFUN
         (:signature (when r (list (car r) :signature (first data))))
         ;; after a test: what it proves

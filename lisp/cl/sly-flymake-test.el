@@ -450,7 +450,8 @@ Positions point at the argument, and SBCL's own type warnings aren't repeated."
 (ert-deftest sly-flymake-test-sbcl-type-hints ()
   "With a hints function, the reply carries hints; without one it doesn't."
   (sly-flymake-test--with-sbcl
-    (let* ((text "(defun f (s) (let ((n (length s))) (if (stringp s) n 0)))\n")
+    (let* ((text (concat "(defun f (s) (let ((n (length s))) (if (stringp s) n 0)))\n"
+                         "(declaim (ftype (function (t) fixnum) g))\n(defun g (s) (length s))\n"))
            (with (with-temp-buffer
                    (setq sly-flymake-hints-function #'ignore)
                    (sly-flymake-test--run-in-sbcl (sly-flymake--form text "CL-USER" nil))))
@@ -461,7 +462,7 @@ Positions point at the argument, and SBCL's own type warnings aren't repeated."
       ;; The result type goes right after the lambda list (s).
       ;; Array indexes are spelled the way you'd declare them.
       (should (cl-find-if (lambda (h) (and (eq (nth 1 h) :return) (= (nth 0 h) 12)
-                                           (equal (nth 2 h) "fixnum")))
+                                           (equal (cddr h) '("fixnum"))))
                           hints))
       ;; The binding's type goes after N.
       (should (cl-find-if (lambda (h) (and (eq (nth 1 h) :bind) (= (nth 0 h) 21)
@@ -474,6 +475,10 @@ Positions point at the argument, and SBCL's own type warnings aren't repeated."
                                            (equal (nth 2 h) "(declaim (ftype (function (t) fixnum) f))")))
                           hints))
       (should-not (cl-find-if (lambda (h) (memq (nth 1 h) '(:arg :arg-cl))) hints))
+      ;; G's result comes from its DECLAIM: marked so, and no lens line.
+      (should (cl-find-if (lambda (h) (and (eq (nth 1 h) :return) (equal (cddr h) '("fixnum" "declared"))))
+                          hints))
+      (should (= 1 (cl-count :signature hints :key #'cadr)))
       (should (cl-find-if (lambda (h) (eq (nth 2 h) :type)) hints)))))
 
 (ert-deftest sly-flymake-test-type-severities-and-hint-positions ()
@@ -549,7 +554,15 @@ with it; in-body hints stay inline."
       (sly-flymake-inlay-hints-mode 1)
       (sly-flymake-hints--receive (current-buffer) '((22 :return "fixnum")))
       (should (equal (sly-flymake-hints--render-text)
-                     "(progn\n  → fixnum\n  (defun f (s) (length s)))\n")))))
+                     "(progn\n  → fixnum\n  (defun f (s) (length s)))\n"))
+      ;; A result its DECLAIM FTYPE already gives: nothing above, but still
+      ;; shown at the end of the line.
+      (sly-flymake-hints--receive (current-buffer) '((22 :return "fixnum" "declared")))
+      (should-not sly-flymake-hints--overlays)
+      (setq sly-flymake-hints-placement 'end-of-line)
+      (sly-flymake-hints--draw)
+      (should (equal (sly-flymake-hints--render-text)
+                     "(progn\n  (defun f (s) → fixnum (length s)))\n")))))
 
 (ert-deftest sly-flymake-test-hints-ascii-and-vague ()
   "The ASCII fallback, and no hint that says only number or t."
