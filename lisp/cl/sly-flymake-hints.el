@@ -26,6 +26,12 @@
 ;;
 ;;   (defun label (p) → simple-string
 ;;
+;; or, with `sly-flymake-hints-placement' set to `above', on a line of its
+;; own, so the DEFUN's line stays as written:
+;;
+;;   → simple-string
+;;   (defun label (p)
+;;
 ;; `bindings': that, and the type of each LET variable.
 ;;
 ;;   (let ((sum 0)
@@ -91,6 +97,19 @@
 `lens'        above each DEFUN without one, the DECLAIM FTYPE you'd write
 `eldoc'       nothing inline: the type of the form at point in the echo area"
   :type '(choice (const signatures) (const bindings) (const full) (const lens) (const eldoc))
+  :initialize #'custom-initialize-default
+  :set #'sly-flymake-hints--set-and-redraw)
+
+(defcustom sly-flymake-hints-placement 'end-of-line
+  "Where a DEFUN's result type goes, in every style that shows it.
+`end-of-line'  after the lambda list:  (defun label (p) → simple-string
+`above'        on a dim line of its own above the DEFUN, so the DEFUN's
+               line keeps only the code (and any sync mark):
+                 → simple-string
+                 (defun label (p)
+Hints inside the body (LET variables, tests) stay where they are."
+  :type '(choice (const :tag "After the lambda list" end-of-line)
+                 (const :tag "On a line above the DEFUN" above))
   :initialize #'custom-initialize-default
   :set #'sly-flymake-hints--set-and-redraw)
 
@@ -161,15 +180,24 @@ puts its label at the same spot.")
   (mapc #'delete-overlay sly-flymake-hints--overlays)
   (setq sly-flymake-hints--overlays nil))
 
+(defun sly-flymake-hints--above-p (kind)
+  "Does a hint of KIND go on a line of its own above its line?"
+  (or (eq kind :signature)
+      (and (eq kind :return) (eq sly-flymake-hints-placement 'above))))
+
 (defun sly-flymake-hints--make (pos kind label &optional var)
-  (let* ((text (propertize (sly-flymake-hints--text kind label var)
+  (let* ((above (sly-flymake-hints--above-p kind))
+         (text (propertize (if above
+                               (string-trim-left (sly-flymake-hints--text kind label var))
+                             (sly-flymake-hints--text kind label var))
                            'face 'sly-flymake-hint
                            'cursor 0))
          ov)
-    (if (eq kind :signature)
-        ;; A line of its own above the DEFUN, at its indentation.
+    (if above
+        ;; A line of its own above the DEFUN's first line, at its indentation.
         (save-excursion
           (goto-char pos)
+          (back-to-indentation)
           (let ((col (current-column)) (bol (line-beginning-position)))
             (setq ov (make-overlay bol bol))
             (overlay-put ov 'before-string (concat (make-string col ?\s) text "\n"))))

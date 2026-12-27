@@ -507,7 +507,8 @@ Positions point at the argument, and SBCL's own type warnings aren't repeated."
   `(with-temp-buffer
      (insert sly-flymake-test--hint-text)
      (let ((sly-flymake-inlay-hints-style ,style)
-           (sly-flymake-hints-ascii nil))
+           (sly-flymake-hints-ascii nil)
+           (sly-flymake-hints-placement 'end-of-line))
        (sly-flymake-inlay-hints-mode 1)
        (sly-flymake-hints--receive (current-buffer) sly-flymake-test--hint-data)
        ,@body)))
@@ -530,6 +531,25 @@ Positions point at the argument, and SBCL's own type warnings aren't repeated."
   (sly-flymake-test--with-hints 'eldoc
     (should-not sly-flymake-hints--overlays)
     (should (equal (sly-flymake-hints--render-text) sly-flymake-test--hint-text))))
+
+(ert-deftest sly-flymake-test-hints-placement-above ()
+  "The result type can go on a line of its own above the DEFUN, indented
+with it; in-body hints stay inline."
+  (sly-flymake-test--with-hints 'full
+    (setq sly-flymake-hints-placement 'above)
+    (sly-flymake-hints--draw)
+    (should (equal (sly-flymake-hints--render-text)
+                   (concat "→ fixnum\n(defun f (s)\n"
+                           "  (let ((n ∈ fixnum (length s)) (m (g s)))\n"
+                           "    (if (stringp s) ⇒ s ∈ string n m)))\n"))))
+  (with-temp-buffer
+    (insert "(progn\n  (defun f (s) (length s)))\n")
+    (let ((sly-flymake-inlay-hints-style 'signatures) (sly-flymake-hints-ascii nil)
+          (sly-flymake-hints-placement 'above))
+      (sly-flymake-inlay-hints-mode 1)
+      (sly-flymake-hints--receive (current-buffer) '((22 :return "fixnum")))
+      (should (equal (sly-flymake-hints--render-text)
+                     "(progn\n  → fixnum\n  (defun f (s) (length s)))\n")))))
 
 (ert-deftest sly-flymake-test-hints-ascii-and-vague ()
   "The ASCII fallback, and no hint that says only number or t."
