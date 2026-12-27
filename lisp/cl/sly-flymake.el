@@ -21,6 +21,15 @@
 ;; are unbound; bind them yourself, e.g.
 ;;   (keymap-set sly-editing-mode-map "C-c C-h" #'sly-flymake-fill-hole)
 ;;
+;; A type checker (slynk-types.lisp, next to this file) runs after SBCL's
+;; compile.  It adds what SBCL doesn't say: calls that will fail because of
+;; what another function returns, mypy-style "may not be" warnings for
+;; declared types, MAKE-INSTANCE initargs, CLOS methods, and the result of
+;; `(reveal-type FORM)' as a note.  Its diagnostics have the type names
+;; "type" and "type?" in the diagnostics buffer.  Set
+;; `sly-flymake-types-file' to nil to turn it off, and
+;; `sly-flymake-type-strictness' to say how much it reports.
+;;
 ;; Nothing showing up?  M-x sly-flymake-status says why: not connected,
 ;; a check stuck or failed, the backend disabled, wrong package...  Failures
 ;; also show as an error on the first line and in M-x flymake-switch-to-log-buffer.
@@ -48,6 +57,25 @@
   "If non-nil, the slynk-typed-holes.lisp file to load as well.
 When it is loaded, holes use its ranking instead of the built-in one."
   :type '(choice (const nil) file))
+
+(defcustom sly-flymake-types-file
+  (expand-file-name "slynk-types.lisp" sly-flymake--dir)
+  "The type checker's Lisp side, loaded with the backend.  nil turns it off."
+  :type '(choice (const :tag "No type checking" nil) file))
+
+(defcustom sly-flymake-type-strictness 'relaxed
+  "How much the type checker reports.
+nil: only calls that can never work.
+`relaxed': those, plus values whose declared or inferred type may not fit,
+leaving out number and array mismatches that untyped code is full of.
+`pedantic': every value that may not fit."
+  :type '(choice (const :tag "Certain errors only" nil)
+                 (const :tag "Relaxed" relaxed)
+                 (const :tag "Pedantic" pedantic)))
+
+(defcustom sly-flymake-type-warning-type :warning
+  "Flymake type for the type checker's \"may not be\" warnings."
+  :type '(choice (const :warning) (const :note)))
 
 (defcustom sly-flymake-style-warning-type :warning
   "Flymake type for SBCL style warnings (undefined functions, unused variables)."
@@ -81,6 +109,20 @@ every time instead."
 (put 'sly-flymake-hole 'flymake-category 'flymake-note)
 (put 'sly-flymake-hole 'face 'sly-flymake-hole)
 (put 'sly-flymake-hole 'flymake-type-name "hole")
+
+;; Type checker diagnostics: a "type" error will fail every time the code
+;; runs, so it looks like SBCL's own type warnings; a "type?" warning may.
+(put 'sly-flymake-type-error 'flymake-category 'flymake-warning)
+(put 'sly-flymake-type-error 'flymake-type-name "type")
+(put 'sly-flymake-type-warning 'flymake-type-name "type?")
+(put 'sly-flymake-type-note 'flymake-category 'flymake-note)
+(put 'sly-flymake-type-note 'flymake-type-name "type")
+
+(defvar-local sly-flymake-hints-function nil
+  "When non-nil, each check also asks for type hints and calls this with
+the buffer and a list of hints, in buffer positions: (POS KIND LABEL), or
+(START END :type LABEL) for the type of the form there.  Set by
+`sly-flymake-inlay-hints-mode'.")
 
 (defvar-local sly-flymake--request 0)
 (defvar sly-flymake--clear-cache nil
@@ -229,6 +271,8 @@ debugger: that covers errors, stack and heap exhaustion (any
                   ,(sly-flymake--load-form sly-flymake-lisp-file "SLYNK-FLYMAKE")
                   ,@(when holes
                       (list (sly-flymake--load-form holes "SLYNK-TYPED-HOLES")))
+                  ,@(when sly-flymake-types-file
+                      (list (sly-flymake--load-form sly-flymake-types-file "SLYNK-TYPES")))
                   (cl:funcall (cl:or (cl:find-symbol ,function "SLYNK-FLYMAKE")
                                      (cl:error "SLYNK-FLYMAKE has no function ~A; is ~A out of date?"
                                                ,function ,(file-name-nondirectory sly-flymake-lisp-file)))
@@ -243,7 +287,12 @@ debugger: that covers errors, stack and heap exhaustion (any
                                :buffer-id (if repl (concat (buffer-name) " input")
                                             (or buffer-file-name (buffer-name)))
                                :clear-cache (if clear 'cl:t 'cl:nil)
-                               :repl (if repl 'cl:t 'cl:nil))))
+                               :repl (if repl 'cl:t 'cl:nil)
+                               :types (cond ((not sly-flymake-types-file) :off)
+                                            ((eq sly-flymake-type-strictness 'pedantic) :pedantic)
+                                            (sly-flymake-type-strictness :relaxed)
+                                            (t :certain))
+                               :hints (if sly-flymake-hints-function 'cl:t 'cl:nil))))
 
 (defun sly-flymake--set-notes-form ()
   `(cl:let ((cl-user::s (cl:and (cl:find-package "SLYNK-FLYMAKE")
@@ -281,6 +330,12 @@ debugger: that covers errors, stack and heap exhaustion (any
     (:style-warning sly-flymake-style-warning-type)
     (:note :note)
     (:hole 'sly-flymake-hole)
+    (:type-error 'sly-flymake-type-error)
+    (:type-warning
+     (put 'sly-flymake-type-warning 'flymake-category
+          (if (eq sly-flymake-type-warning-type :note) 'flymake-note 'flymake-warning))
+     'sly-flymake-type-warning)
+    (:type-note 'sly-flymake-type-note)
     (_ :warning)))
 
 (defun sly-flymake--make-diagnostics (buffer result &optional base)
@@ -303,6 +358,20 @@ BASE is the buffer position of character 0 of the text that was checked."
                                                (sly-flymake--type severity)
                                                message data))))
                 diags)))))
+
+(defun sly-flymake--absolute-hints (result base)
+  "RESULT's hints with buffer positions instead of offsets from BASE."
+  (let ((base (or base 1)) (max (1+ (buffer-size))))
+    (delq nil
+          (mapcar (lambda (h)
+                    (pcase h
+                      (`(,start ,end :type ,label)
+                       (and (integerp start) (integerp end)
+                            (list (min max (+ base start)) (min max (+ base end)) :type label)))
+                      (`(,pos ,kind ,label)
+                       (and (integerp pos) (stringp label)
+                            (list (min max (+ base pos)) kind label)))))
+                  (plist-get result :hints)))))
 
 ;;;; State of each buffer's checks
 
@@ -419,7 +488,10 @@ Diagnostics are passed to REPORT-FN."
                                      (list :emacs-ms (round (* 1000 (- (float-time) sent))))))
                        (sly-flymake--set-state nil)
                        (flymake-log :debug "Check %d done %S" id sly-flymake-last-stats)
-                       (funcall report-fn (sly-flymake--make-diagnostics buffer result base))))
+                       (funcall report-fn (sly-flymake--make-diagnostics buffer result base))
+                       (when (and sly-flymake-hints-function (plist-member result :hints))
+                         (funcall sly-flymake-hints-function buffer
+                                  (sly-flymake--absolute-hints result base)))))
               ;; `sly-eval-async' would swallow this and Flymake would wait forever.
               (error
                (sly-flymake--report-failure
@@ -521,6 +593,8 @@ Diagnostics are passed to REPORT-FN."
      (format "Last stats:            %S" sly-flymake-last-stats)
      (format "Lisp side file:        %s%s" sly-flymake-lisp-file
              (if (file-readable-p sly-flymake-lisp-file) "" "  (NOT READABLE)"))
+     (format "Type checker:          %s%s" (or sly-flymake-types-file "off")
+             (if sly-flymake-types-file (format " (%s)" (or sly-flymake-type-strictness "certain errors only")) ""))
      (format "Fasl directory:        %s" sly-flymake-fasl-directory)
      (format "Timeout:               %s" sly-flymake-timeout))))
 
@@ -548,7 +622,8 @@ Asks the Lisp too: implementation, and whether the Lisp side is loaded."
          '(cl:list :impl (cl:lisp-implementation-type)
                    :version (cl:lisp-implementation-version)
                    :sbcl (cl:and (cl:member :sbcl cl:*features*) cl:t)
-                   :lisp-side-loaded (cl:and (cl:find-package "SLYNK-FLYMAKE") cl:t))
+                   :lisp-side-loaded (cl:and (cl:find-package "SLYNK-FLYMAKE") cl:t)
+                   :type-checker-loaded (cl:and (cl:find-package "SLYNK-TYPES") cl:t))
          (lambda (info)
            (when (buffer-live-p out)
              (with-current-buffer out

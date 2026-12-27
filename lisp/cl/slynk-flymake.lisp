@@ -2,9 +2,13 @@
 ;;;;
 ;;;; Prototype, SBCL only (uses sb-c / sb-kernel internals).
 ;;;;
-;;;; Entry point: (slynk-flymake:check-buffer TEXT PACKAGE-NAME &key buffer-id clear-cache)
-;;;; returns (:diagnostics ((start end severity message data) ...) :stats (...))
-;;;; with 0-based character offsets into TEXT.
+;;;; Entry point: (slynk-flymake:check-buffer TEXT PACKAGE-NAME &key buffer-id clear-cache hints)
+;;;; returns (:diagnostics ((start end severity message data) ...) :hints (...) :stats (...))
+;;;; with 0-based character offsets into TEXT.  :hints is there only when asked for.
+;;;;
+;;;; When slynk-types.lisp is loaded too, its type checker runs over the same
+;;;; forms after SBCL, adding :type-error, :type-warning and :type-note
+;;;; diagnostics, and the inlay hints.
 ;;;;
 ;;;; How it stays side-effect free:
 ;;;;  * Forms are read into a throwaway clone of their package, so new symbols
@@ -25,6 +29,7 @@
 (defpackage #:slynk-flymake
   (:use #:cl)
   (:export #:check-buffer #:clear-cache #:*report-notes* #:*use-typed-holes* #:*opaque-macros*
+           #:*type-check* #:*type-strictness*
            #:sync-status #:loaded-source))
 
 (in-package #:slynk-flymake)
@@ -32,6 +37,11 @@
 (defvar *report-notes* nil "Also report SBCL optimization notes.")
 (defvar *use-typed-holes* t
   "Ask slynk-typed-holes:hole-info about each hole when that package is loaded.")
+(defvar *type-check* t
+  "Run slynk-types's checker too, when that package is loaded.")
+(defvar *type-strictness* :relaxed
+  "How much the type checker says: NIL for only calls that can never work,
+:RELAXED for those plus likely mistakes, :PEDANTIC for every possible mismatch.")
 (defvar *lock* (sb-thread:make-mutex :name "slynk-flymake"))
 (defvar *cache* (make-hash-table :test 'equal) "buffer-id -> (time . table)")
 (defparameter *cache-ttl* 1800 "Seconds a buffer's cache lives without a check.")
@@ -748,6 +758,72 @@ condition names."
                           :source "built-in"))))))))
 
 ;;;; ------------------------------------------------------------------
+;;;; The type checker (slynk-types.lisp), when it is loaded
+
+(defun types-function (name)
+  (and *type-check*
+       (let ((p (find-package "SLYNK-TYPES")))
+         (and p (let ((s (find-symbol name p))) (and s (fboundp s) s))))))
+
+(defun buffer-macro-env (ctx)
+  "A lexical environment holding the buffer's own DEFMACROs, so the type
+checker expands them as the compile step does.  NIL if they don't compile."
+  (let ((macros (ctx-macros ctx)))
+    (when macros
+      (ignore-errors
+       (let ((*error-output* (make-broadcast-stream)))
+         (funcall (compile nil `(lambda ()
+                                  (macrolet (,@macros
+                                             (%grab-env (&environment e) `',e))
+                                    (%grab-env))))))))))
+
+(defun clean-scratch-names (s)
+  (loop for (scratch . real) in *scratch-names*
+        do (setf s (replace-all s (concatenate 'string (string-downcase scratch) "::") "")
+                 s (replace-all s (concatenate 'string scratch "::") "")
+                 s (replace-all s (string-downcase scratch) (string-downcase real))
+                 s (replace-all s scratch real)))
+  s)
+
+(defun overlapsp (a b)
+  (and (< (first a) (second b)) (< (first b) (second a))))
+
+(defun sbcl-says-the-same-p (d sbcl-diags)
+  "True when SBCL already reported this type problem at the same place."
+  (some (lambda (s)
+          (and (member (third s) '(:warning :error :style-warning))
+               (overlapsp d s)
+               (or (and (= (first d) (first s)) (= (second d) (second s)))
+                   (some (lambda (phrase) (search phrase (fourth s)))
+                         '("conflicts with" "is called with" "not a known argument keyword"
+                           "conflicting with")))))
+        sbcl-diags))
+
+(defun type-check-tls (tls ctx map text hints)
+  "Returns (values diagnostics hints) from slynk-types, positions in TEXT."
+  (let ((check (types-function "CHECK-TOPLEVELS")))
+    (when check
+      (multiple-value-bind (diags hs)
+          (funcall check
+                   (mapcar (lambda (tl) (list (tl-form tl) (tl-start tl) (tl-end tl) (tl-scratch tl)))
+                           tls)
+                   :range-fn (lambda (cons) (gethash cons map))
+                   :text text
+                   :macro-env (buffer-macro-env ctx)
+                   :opaque-macros *opaque-macros*
+                   :strict *type-strictness*
+                   :collect hints)
+        (values (mapcar (lambda (d)
+                          (list (first d) (second d) (third d) (clean-scratch-names (fourth d))
+                                (list :source "slynk-types")))
+                        diags)
+                (mapcar (lambda (h)
+                          (if (eq (third h) :type)
+                              (list (first h) (second h) :type (clean-scratch-names (fourth h)))
+                              (list (first h) (second h) (clean-scratch-names (third h)))))
+                        hs))))))
+
+;;;; ------------------------------------------------------------------
 ;;;; Entry point
 
 (defun target-name (pkg)
@@ -770,9 +846,15 @@ condition names."
                                                        (setf (gethash fn *macro-ids*)
                                                              (incf *macro-counter*)))))))))
 
-(defun check-buffer (text package-name &key buffer-id clear-cache repl)
+(defun check-buffer (text package-name &key buffer-id clear-cache repl hints (types :default))
+  "TYPES: :OFF, :CERTAIN, :RELAXED or :PEDANTIC for the type checker;
+:DEFAULT goes by *TYPE-CHECK* and *TYPE-STRICTNESS*."
   (sb-thread:with-recursive-lock (*lock*)
-    (let* ((t0 (get-internal-real-time))
+    (let* ((*type-check* (if (eq types :default) *type-check* (not (eq types :off))))
+           (*type-strictness* (case types
+                                (:certain nil) (:relaxed :relaxed) (:pedantic :pedantic)
+                                (t *type-strictness*)))
+           (t0 (get-internal-real-time))
            (map (make-hash-table :test 'eq))
            (*holes* (make-hash-table))
            (*hole-counter* 0)
@@ -782,7 +864,8 @@ condition names."
            (old (let ((e (and buffer-id (gethash buffer-id *cache*))))
                   (if (and e (not clear-cache) (< (- now (car e)) *cache-ttl*)) (cdr e) (make-hash-table :test 'equal))))
            (new (make-hash-table :test 'equal))
-           (diags '()) (compiled 0) (cached 0) (scratch '()) (ntls 0))
+           (diags '()) (compiled 0) (cached 0) (scratch '()) (ntls 0)
+           (type-hints '()) (type-ms nil))
       (unwind-protect
            (multiple-value-bind (tls read-diags scratch-alist)
                (read-toplevel-forms text (guess-package package-name) map)
@@ -840,6 +923,27 @@ condition names."
                    (setf (gethash key new) rel)
                    (dolist (d rel)
                      (push (list* (+ (first d) (tl-start tl)) (+ (second d) (tl-start tl)) (cddr d)) diags))))
+               ;; The type checker sees every form each time: what it says about
+               ;; one depends on the others, so its results aren't cached.
+               (let ((t1 (get-internal-real-time)))
+                 (multiple-value-bind (tdiags ths)
+                     (handler-case (type-check-tls tls ctx map text hints)
+                       (error () (values nil nil)))
+                   (when (types-function "CHECK-TOPLEVELS")
+                     ;; (reveal-type x) is the checker's, not an undefined function.
+                     (setf diags (remove-if (lambda (d)
+                                              (and (eq (third d) :style-warning)
+                                                   (search "undefined function" (fourth d) :test #'char-equal)
+                                                   (search "reveal-type" (fourth d) :test #'char-equal)))
+                                            diags)))
+                   (dolist (d tdiags)
+                     (unless (and (member (third d) '(:type-error :type-warning))
+                                  (sbcl-says-the-same-p d diags))
+                       (push d diags)))
+                   (setf type-hints ths)
+                   (when (types-function "CHECK-TOPLEVELS")
+                     (setf type-ms (round (* 1000 (- (get-internal-real-time) t1))
+                                          internal-time-units-per-second)))))
                ;; At a REPL prompt the input is usually unfinished while you type.
                (when repl
                  (setf read-diags (remove-if (lambda (d) (search "Unfinished form" (fourth d))) read-diags)))
@@ -858,9 +962,12 @@ condition names."
       (loop for k being the hash-keys of *cache* using (hash-value e)
             when (>= (- now (car e)) *cache-ttl*) collect k into stale
             finally (dolist (k stale) (remhash k *cache*)))
-      (list :diagnostics diags
-            :stats (list :forms ntls :compiled compiled :cached cached
-                         :ms (round (* 1000 (- (get-internal-real-time) t0)) internal-time-units-per-second))))))
+      (list* :diagnostics diags
+             :stats (list* :forms ntls :compiled compiled :cached cached
+                           (append (and type-ms (list :type-ms type-ms))
+                                   (list :ms (round (* 1000 (- (get-internal-real-time) t0))
+                                                    internal-time-units-per-second))))
+             (and hints (list :hints type-hints))))))
 
 
 ;;;; ------------------------------------------------------------------

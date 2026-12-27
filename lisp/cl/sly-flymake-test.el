@@ -389,6 +389,100 @@ WRAPPER, a format string with one ~A, wraps the printed form."
                    (cl:list :failed (cl:princ-to-string cl-user::e)))))))
       (should (string-match-p "stack" (downcase (plist-get r :failed)))))))
 
+;;; Type checker (slynk-types.lisp)
+
+(defun sly-flymake-test--type-diags (result)
+  (cl-remove-if-not (lambda (d) (memq (nth 2 d) '(:type-error :type-warning :type-note)))
+                    (plist-get result :diagnostics)))
+
+(ert-deftest sly-flymake-test-sbcl-type-checker ()
+  "What SBCL misses: a result type from another DEFUN, a may-fail call, REVEAL-TYPE.
+Positions point at the argument, and SBCL's own type warnings aren't repeated."
+  (sly-flymake-test--with-sbcl
+    (let* ((text (concat "(defun label (p) (format nil \"~a\" p))\n"
+                         "(defun use-label (p) (+ 1 (label p)))\n"
+                         "(defun maybe (x) (declare (type (or string fixnum) x)) (+ x 1))\n"
+                         "(defun shown (x) (reveal-type (length x)))\n"
+                         "(defun sbcl-sees-it () (+ 1 \"a\"))\n"))
+           (result (with-temp-buffer
+                     (sly-flymake-test--run-in-sbcl (sly-flymake--form text "CL-USER" nil))))
+           (types (sly-flymake-test--type-diags result)))
+      (should-not (plist-get result :failed))
+      (let ((d (cl-find :type-error types :key #'caddr)))
+        (should d)
+        (should (equal (substring text (nth 0 d) (nth 1 d)) "(label p)"))
+        (should (string-match-p "simple-string, which can never be number" (nth 3 d)))
+        (should (equal (nth 4 d) '(:source "slynk-types"))))
+      (let ((d (cl-find :type-warning types :key #'caddr)))
+        (should d)
+        (should (equal (substring text (nth 0 d) (nth 1 d)) "x"))
+        (should (string-match-p "may not be number" (nth 3 d))))
+      (should (cl-find-if (lambda (d) (and (eq (nth 2 d) :type-note)
+                                           (string-match-p "(length x) is index" (nth 3 d))))
+                          types))
+      ;; (+ 1 "a"): SBCL's warning only.
+      (should (= 1 (cl-count-if (lambda (d) (string-match-p "\"a\"" (substring text (nth 0 d) (nth 1 d))))
+                                (plist-get result :diagnostics))))
+      (should (plist-get (plist-get result :stats) :type-ms)))))
+
+(ert-deftest sly-flymake-test-sbcl-type-checker-settings ()
+  "Strictness nil drops may-fail warnings; no types file, no type checking."
+  (sly-flymake-test--with-sbcl
+    (let* ((text "(defun maybe (x) (declare (type (or string fixnum) x)) (+ x 1))\n(defun lbl () (format nil \"x\"))\n(defun f () (+ 1 (lbl)))\n")
+           (certain (with-temp-buffer
+                      (let ((sly-flymake-type-strictness nil))
+                        (sly-flymake-test--run-in-sbcl
+                         `(cl:progn ,(sly-flymake--remote-call "CLEAR-CACHE")
+                                    ,(sly-flymake--set-notes-form)
+                                    ,(sly-flymake--form text "CL-USER" nil))))))
+           (off (with-temp-buffer
+                  (let ((sly-flymake-types-file nil))
+                    (sly-flymake-test--run-in-sbcl
+                     `(cl:progn ,(sly-flymake--set-notes-form)
+                                ,(sly-flymake--form text "CL-USER" nil)))))))
+      (should-not (cl-find :type-warning (sly-flymake-test--type-diags certain) :key #'caddr))
+      (should (cl-find :type-error (sly-flymake-test--type-diags certain) :key #'caddr))
+      (should-not (sly-flymake-test--type-diags off))
+      (should-not (plist-get (plist-get off :stats) :type-ms)))))
+
+(ert-deftest sly-flymake-test-sbcl-type-hints ()
+  "With a hints function, the reply carries hints; without one it doesn't."
+  (sly-flymake-test--with-sbcl
+    (let* ((text "(defun f (s) (let ((n (length s))) (if (stringp s) n 0)))\n")
+           (with (with-temp-buffer
+                   (setq sly-flymake-hints-function #'ignore)
+                   (sly-flymake-test--run-in-sbcl (sly-flymake--form text "CL-USER" nil))))
+           (without (with-temp-buffer
+                      (sly-flymake-test--run-in-sbcl (sly-flymake--form text "CL-USER" nil))))
+           (hints (plist-get with :hints)))
+      (should-not (plist-member without :hints))
+      ;; The result type goes right after the lambda list (s).
+      (should (cl-find-if (lambda (h) (and (eq (nth 1 h) :return) (= (nth 0 h) 12)
+                                           (equal (nth 2 h) "index")))
+                          hints))
+      ;; The binding's type goes after N.
+      (should (cl-find-if (lambda (h) (and (eq (nth 1 h) :bind) (= (nth 0 h) 21)
+                                           (equal (nth 2 h) "index")))
+                          hints))
+      (should (cl-find-if (lambda (h) (and (eq (nth 1 h) :narrow) (equal (nth 2 h) "s: string")))
+                          hints))
+      (should (cl-find-if (lambda (h) (eq (nth 2 h) :type)) hints)))))
+
+(ert-deftest sly-flymake-test-type-severities-and-hint-positions ()
+  (should (eq (sly-flymake--type :type-error) 'sly-flymake-type-error))
+  (let ((sly-flymake-type-warning-type :note))
+    (should (eq (sly-flymake--type :type-warning) 'sly-flymake-type-warning))
+    (should (eq (get 'sly-flymake-type-warning 'flymake-category) 'flymake-note)))
+  (let ((sly-flymake-type-warning-type :warning))
+    (sly-flymake--type :type-warning)
+    (should (eq (get 'sly-flymake-type-warning 'flymake-category) 'flymake-warning)))
+  (with-temp-buffer
+    (insert "abcdefghij")
+    (should (equal (sly-flymake--absolute-hints
+                    '(:hints ((2 :return "fixnum") (1 4 :type "list") (99 :bind "x") (bad)))
+                    3)
+                   '((5 :return "fixnum") (4 7 :type "list") (11 :bind "x"))))))
+
 ;;; Image macros: cache keys, opaque macros
 
 (defun sly-flymake-test--chk (text id &optional opaque)
