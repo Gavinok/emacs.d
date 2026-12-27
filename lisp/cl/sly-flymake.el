@@ -213,13 +213,33 @@ that marks a request in flight can always clear the mark."
 ;; The Lisp side goes over the connection as text, so the Lisp needn't see
 ;; Emacs's files.  It is sent once per connection (and again after a failed
 ;; request), since it is tens of kilobytes.
+(defun sly-flymake--wait-form (package)
+  "A form that waits while another request is still loading PACKAGE.
+Requests run in their own threads, so at connection time a second one
+(from `sly-sync-marks-mode', say) can arrive while the first is loading
+the file it was told not to send again."
+  `(cl:let ((cl-user::key (cl:intern ,package "KEYWORD")))
+     (cl:loop :repeat 600
+              :while (cl:let ((cl-user::state (cl:get cl-user::key :sly-flymake-state)))
+                      (cl:or (cl:eq cl-user::state :loading)
+                             (cl:and (cl:null cl-user::state) (cl:null (cl:find-package ,package)))))
+              :do (cl:sleep 0.05))))
+
+(defun sly-flymake--wait-form-if-loading (package)
+  "A form that waits while another request is loading PACKAGE right now."
+  `(cl:loop :repeat 600
+            :while (cl:eq (cl:get (cl:intern ,package "KEYWORD") :sly-flymake-state) :loading)
+            :do (cl:sleep 0.05)))
+
 (defun sly-flymake--load-form (file package)
   "A form that loads FILE into the Lisp unless PACKAGE (a string) exists.
 FILE's text is sent; with `sly-flymake-fasl-directory', the Lisp compiles
 it once to a fasl there, named by a hash of the text, and if that fails
-loads the text as source.  Return nil when this connection already got it."
+loads the text as source.  When this connection already got it, the form
+only waits for a load still in progress."
   (let ((conn (sly-flymake--connection)))
-    (unless (and conn (member package (process-get conn 'sly-flymake-sent)))
+    (if (and conn (member package (process-get conn 'sly-flymake-sent)))
+        (sly-flymake--wait-form package)
       (when conn (process-put conn 'sly-flymake-sent
                               (cons package (process-get conn 'sly-flymake-sent))))
       (let* ((text (with-temp-buffer (insert-file-contents file) (buffer-string)))
@@ -228,7 +248,11 @@ loads the text as source.  Return nil when this connection already got it."
                            (substring (secure-hash 'sha1 text) 0 12)))
              (load-text `(cl:with-input-from-string (cl-user::s cl-user::text)
                            (cl:load cl-user::s))))
-        `(cl:unless (cl:find-package ,package)
+        `(cl:progn
+          ,(sly-flymake--wait-form-if-loading package)
+          (cl:unless (cl:find-package ,package)
+           (cl:setf (cl:get (cl:intern ,package "KEYWORD") :sly-flymake-state) :loading)
+           (cl:unwind-protect
            (cl:let ((cl-user::text ,text))
              ,(if (not dir)
                   load-text
@@ -254,7 +278,8 @@ loads the text as source.  Return nil when this connection already got it."
                            (cl:unless (cl:compile-file cl-user::src :output-file cl-user::fasl)
                              (cl:error "Compile-file failed"))))
                        (cl:load cl-user::fasl))
-                   (cl:error () ,load-text)))))))))
+                   (cl:error () ,load-text))))
+             (cl:setf (cl:get (cl:intern ,package "KEYWORD") :sly-flymake-state) :ready))))))))
 
 (defun sly-flymake--remote-call (function &rest args)
   "Return a form that loads the Lisp side if needed, then calls FUNCTION.

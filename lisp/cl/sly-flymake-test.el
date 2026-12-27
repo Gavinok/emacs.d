@@ -263,7 +263,8 @@
   (let ((sly-flymake-fasl-directory "/tmp/x/"))
    (cl-letf (((symbol-function 'sly-flymake--connection) (lambda () nil)))
     (dolist (form (list (sly-flymake--form "(foo)" "CL-USER" t)
-                        (sly-flymake--set-notes-form)))
+                        (sly-flymake--set-notes-form)
+                        (sly-flymake--wait-form "SLYNK-FLYMAKE")))
       (dolist (sym (flatten-tree form))
         (when (and (symbolp sym) sym)
           (should (or (keywordp sym) (eq sym 'quote)
@@ -1059,7 +1060,10 @@ Hidden marks are reset."
            (form (sly-flymake--load-form sly-flymake-lisp-file "SLYNK-FLYMAKE")))
       (should (member text (flatten-tree form)))
       (should-not (member sly-flymake-lisp-file (flatten-tree form)))
-      (should-not (sly-flymake--load-form sly-flymake-lisp-file "SLYNK-FLYMAKE"))
+      ;; The second time only waits for a load still running in another request.
+      (let ((again (sly-flymake--load-form sly-flymake-lisp-file "SLYNK-FLYMAKE")))
+        (should-not (member text (flatten-tree again)))
+        (should (memq 'cl:sleep (flatten-tree again))))
       ;; Another package is tracked separately.
       (should (sly-flymake--load-form sly-flymake-lisp-file "OTHER"))
       ;; A failed request means the Lisp may not have it: send again.
