@@ -23,7 +23,8 @@
 (require 'cl-lib)
 (let ((dir (file-name-directory (or load-file-name buffer-file-name))))
   (load (expand-file-name "sly-flymake" dir) nil t)
-  (load (expand-file-name "sly-sync-marks" dir) nil t))
+  (load (expand-file-name "sly-sync-marks" dir) nil t)
+  (load (expand-file-name "sly-flymake-hints" dir) nil t))
 
 ;;;; Fake connection
 
@@ -483,6 +484,68 @@ Positions point at the argument, and SBCL's own type warnings aren't repeated."
                     '(:hints ((2 :return "fixnum") (1 4 :type "list") (99 :bind "x") (bad)))
                     3)
                    '((5 :return "fixnum") (4 7 :type "list") (11 :bind "x"))))))
+
+;;; Inlay type hints (sly-flymake-hints)
+
+(defconst sly-flymake-test--hint-text
+  "(defun f (s)\n  (let ((n (length s)) (m (g s)))\n    (if (stringp s) n m)))\n")
+
+(defconst sly-flymake-test--hint-data
+  ;; As `sly-flymake--absolute-hints' gives them, for the text above.
+  '((1 :signature "(?) -> index") (13 :return "index") (24 :bind "index")
+    (39 :bind "dynamic") (43 :arg "x") (33 :arg-cl "sequence") (67 :narrow "s: string")
+    (16 72 :type "index") (25 35 :type "index") (56 67 :type "boolean")))
+
+(defmacro sly-flymake-test--with-hints (style &rest body)
+  (declare (indent 1))
+  `(with-temp-buffer
+     (insert sly-flymake-test--hint-text)
+     (let ((sly-flymake-inlay-hints-style ,style)
+           (sly-flymake-hints-cl-parameters nil))
+       (sly-flymake-inlay-hints-mode 1)
+       (sly-flymake-hints--receive (current-buffer) sly-flymake-test--hint-data)
+       ,@body)))
+
+(ert-deftest sly-flymake-test-hints-styles ()
+  "Each style draws its own hints, and none says \"dynamic\"."
+  (sly-flymake-test--with-hints 'signatures
+    (should (equal (sly-flymake-hints--render-text)
+                   "(defun f (s) → index\n  (let ((n (length s)) (m (g s)))\n    (if (stringp s) n m)))\n")))
+  (sly-flymake-test--with-hints 'bindings
+    (should (string-match-p "((n: index (length s)) (m (g s)))" (sly-flymake-hints--render-text))))
+  (sly-flymake-test--with-hints 'full
+    (let ((text (sly-flymake-hints--render-text)))
+      (should (string-match-p "(g x: s)" text))
+      (should (string-match-p "(stringp s) ⇒ s: string" text))
+      ;; Standard CL functions' parameter names only on request.
+      (should-not (string-match-p "sequence:" text))))
+  (sly-flymake-test--with-hints 'lens
+    (should (string-prefix-p ";; (?) → index\n(defun f (s)\n" (sly-flymake-hints--render-text))))
+  (sly-flymake-test--with-hints 'eldoc
+    (should-not sly-flymake-hints--overlays)
+    (should (equal (sly-flymake-hints--render-text) sly-flymake-test--hint-text))))
+
+(ert-deftest sly-flymake-test-hints-type-at-point ()
+  "The echo area gets the smallest form around point."
+  (sly-flymake-test--with-hints 'eldoc
+    (goto-char 30)                      ; inside (length s)
+    (should (string-match-p "\\`(length s) : index\\'"
+                            (substring-no-properties (sly-flymake-hints--eldoc))))
+    (goto-char 60)                      ; inside (stringp s)
+    (should (string-match-p ": boolean\\'" (sly-flymake-hints--eldoc)))
+    (goto-char 1)
+    (should-not (sly-flymake-hints--eldoc))))
+
+(ert-deftest sly-flymake-test-hints-mode-on-and-off ()
+  (sly-flymake-test--with-hints 'full
+    (should (eq sly-flymake-hints-function #'sly-flymake-hints--receive))
+    (should (memq #'sly-flymake-hints--eldoc eldoc-documentation-functions))
+    (should sly-flymake-hints--overlays)
+    (sly-flymake-inlay-hints-mode -1)
+    (should-not sly-flymake-hints-function)
+    (should-not sly-flymake-hints--overlays)
+    (should-not (cl-some (lambda (o) (overlay-get o 'sly-flymake-hint))
+                         (overlays-in (point-min) (point-max))))))
 
 ;;; Image macros: cache keys, opaque macros
 

@@ -47,11 +47,12 @@
 ;; With any style, `sly-flymake-hints-eldoc' adds that echo-area type, and
 ;; `sly-flymake-type-at-point' says it on demand.
 ;;
-;; Nothing is bound.  A command worth a key, with a suggestion:
-;;   `sly-flymake-type-at-point'   type of the form around point   (C-c C-t)
+;; Nothing is bound.  A command worth a key, with a suggestion next to
+;; sly-sync-marks' C-c C-d C-s (SLY's C-c C-t is the trace dialog):
+;;   `sly-flymake-type-at-point'   type of the form around point   (C-c C-d C-t)
 ;; for example:
 ;;   (with-eval-after-load 'sly-flymake-hints
-;;     (keymap-set sly-flymake-inlay-hints-mode-map "C-c C-t" #'sly-flymake-type-at-point))
+;;     (keymap-set sly-flymake-inlay-hints-mode-map "C-c C-d C-t" #'sly-flymake-type-at-point))
 
 ;;; Code:
 
@@ -105,6 +106,10 @@
   :initialize #'custom-initialize-default
   :set #'sly-flymake-hints--set-and-redraw)
 
+(defvar sly-flymake-hints--priority 10
+  "Overlay priority of the hints.  Decides the order when sly-sync-marks
+puts its label at the same spot.")
+
 (defvar-local sly-flymake-hints--last nil
   "Hints from the last check, in buffer positions.")
 (defvar-local sly-flymake-hints--overlays nil)
@@ -150,10 +155,11 @@
             (setq ov (make-overlay bol bol))
             (overlay-put ov 'before-string (concat (make-string col ?\s) text "\n"))))
       ;; Zero width, so the hint never hides or moves the text around it.
+      ;; A parameter name goes before its argument; anything else trails
+      ;; the token before it.
       (setq ov (make-overlay pos pos))
-      (overlay-put ov 'before-string text))
-    ;; After sly-sync-marks' label at the same spot ("→ number ◦ edited").
-    (overlay-put ov 'priority -10)
+      (overlay-put ov (if (memq kind '(:arg :arg-cl)) 'before-string 'after-string) text))
+    (overlay-put ov 'priority sly-flymake-hints--priority)
     (overlay-put ov 'sly-hint-kind 'type)
     (overlay-put ov 'sly-flymake-hint kind)
     (push ov sly-flymake-hints--overlays)
@@ -234,7 +240,8 @@
   (let* ((start (or start (point-min))) (end (or end (point-max)))
          (inserts (cl-loop for ov in sly-flymake-hints--overlays
                            when (<= start (overlay-start ov) end)
-                           collect (cons (overlay-start ov) (overlay-get ov 'before-string)))))
+                           collect (cons (overlay-start ov) (or (overlay-get ov 'before-string)
+                                                                (overlay-get ov 'after-string))))))
     (setq inserts (sort inserts (lambda (a b) (> (car a) (car b)))))
     (let ((text (buffer-substring-no-properties start end)))
       (dolist (i inserts text)
