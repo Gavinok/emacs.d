@@ -86,7 +86,11 @@ lisp-mode sly-mrepl-mode emacs-lisp-mode
       "(t"                   (p "default")"))" q ")")
 (dolist "(dolist (" (p "needle") " " (p "hay-stack") " " (p "optional-returned-variable")")"n>
         (r "(message needle)")")")
-(ignore "(declare (ignore "(p "_")"))")q
+(ignore "(declare (ignore "(p "_")"))"q)
+
+(try-catch "(handler-case " (p "(error \"some kind of error\")")n>
+           "("(p "error")" (e) "
+           (p "(format nil \"failed with error ~a\" e)")"))"q)
 
 emacs-lisp-mode
 (advice "(defun " (p "adv" name) " (&rest app)" n> p n> "(apply app))" n>
@@ -154,13 +158,45 @@ lisp-mode sly-mrepl-mode
 (defstruct "(defstruct "(p "Name") n>
            "("(p "slot")" " (p "default-value") " :type" (p "type") "))")
 
-(defpackage "(defpackage " (p "my-package" package)n>
-            "(:use :cl)"n>
-            "(:import-from :" (p "alexandria")n>
-            (p ":with-gensyms :curry")")" p ")")
+(defpackage "(defpackage #:" (p (file-name-base (or (buffer-file-name) (buffer-name))) package) n>
+            "(:use #:cl)" n>
+            "(:import-from #:" (p "alexandria") n>
+            (p "#:with-gensyms #:curry") ")" n>
+            "(:export #:" p "))" n n
+            "(in-package #:" (s package) ")" n q)
 
-(in-package (i defpackage) n>
-            "(in-package :" (s package) ")")
+(define-package "(uiop:define-package #:" (p (file-name-base (or (buffer-file-name) (buffer-name))) package) n>
+                "(:use #:cl)" n>
+                "(:mix #:" (p "uiop") ")" n>
+                "(:import-from #:" (p "alexandria") n>
+                (p "#:with-gensyms #:curry") ")" n>
+                "(:export #:" p "))" n n
+                "(in-package #:" (s package) ")" n q)
+
+(defsystem "(asdf:defsystem \"" (p (file-name-base (or (buffer-file-name) (buffer-name))) system) "\"" n>
+           ":description \"" p "\"" n>
+           ":author \"" (p (or user-full-name "")) "\"" n>
+           ":license \"" (p "MIT") "\"" n>
+           ":version \"" (p "0.0.1") "\"" n>
+           ":depends-on (" (p "#:alexandria") ")" n>
+           ":pathname \"" (p "src") "\"" n>
+           ":serial t" n>
+           ":components ((:file \"package\")" n>
+           "(:file \"" (p "main") "\"))" n>
+           ":in-order-to ((test-op (test-op \"" (s system) "/tests\"))))" n q)
+
+(defsystem-test "(asdf:defsystem \"" (p (file-name-base (or (buffer-file-name) (buffer-name))) system) "/tests\"" n>
+                ":depends-on (\"" (s system) "\" \"" (p "fiveam" framework) "\")" n>
+                ":pathname \"" (p "tests") "\"" n>
+                ":components ((:file \"" (p "main") "\"))" n>
+                ":perform (test-op (o c) (symbol-call :" (s framework) " :run! (find-symbol* :" (p "all-tests") " :" (s system) "/tests))))" n q)
+
+(defsystem-inferred "(asdf:defsystem \"" (p (file-name-base (or (buffer-file-name) (buffer-name))) system) "\"" n>
+                    ":class :package-inferred-system" n>
+                    ":description \"" p "\"" n>
+                    ":depends-on (\"" (s system) "/" (p "main") "\"))" n q)
+
+(in-package "(in-package #:" (p (file-name-base (or (buffer-file-name) (buffer-name)))) ")" n q)
 
 (doc
  "Syntax:"n n
