@@ -11,9 +11,11 @@
 ;; each top-level form with SBCL without running it (see slynk-flymake.lisp)
 ;; and returns warnings and typed holes with exact positions.
 ;;
-;; Usage:
-;;   (load "/path/to/sly-flymake.el")
-;;   M-x sly-flymake-mode   in a Lisp buffer, with SLY connected
+;; Usage, as a SLY contrib (Lisp buffers then get `sly-flymake-mode'):
+;;   (add-to-list 'load-path "/path/to/this/directory")
+;;   (add-to-list 'sly-contribs 'sly-flymake 'append)
+;; or by hand: (require 'sly-flymake), then M-x sly-flymake-mode.  Works
+;; with SLIME too, by hand.
 ;;
 ;; Write `_' where an expression should go to get a typed hole: the
 ;; diagnostic says what type the spot needs and what could fill it, and
@@ -31,6 +33,7 @@
 
 (require 'flymake)
 (require 'cl-lib)
+(require 'sly-cl-forms)
 
 (defgroup sly-flymake nil
   "Flymake diagnostics from the connected Lisp."
@@ -145,7 +148,7 @@ that marks a request in flight can always clear the mark."
                         (_ (list :failed (format "Unexpected reply from the Lisp: %S" reply))))))
                ;; A failure may mean the Lisp side never loaded: send it again.
                (when (and conn (eq (car-safe v) :failed))
-                 (process-put conn 'sly-flymake-sent nil))
+                 (process-put conn 'sly-cl-forms-sent nil))
                (funcall cont v)))))
     (pcase (sly-flymake--backend)
       ;; Thread t: a new worker, so a busy REPL thread doesn't hold up checks.
@@ -173,46 +176,8 @@ that marks a request in flight can always clear the mark."
 ;; request), since it is tens of kilobytes.
 (defun sly-flymake--load-form (file package)
   "A form that loads FILE into the Lisp unless PACKAGE (a string) exists.
-FILE's text is sent; with `sly-flymake-fasl-directory', the Lisp compiles
-it once to a fasl there, named by a hash of the text, and if that fails
-loads the text as source.  Return nil when this connection already got it."
-  (let ((conn (sly-flymake--connection)))
-    (unless (and conn (member package (process-get conn 'sly-flymake-sent)))
-      (when conn (process-put conn 'sly-flymake-sent
-                              (cons package (process-get conn 'sly-flymake-sent))))
-      (let* ((text (with-temp-buffer (insert-file-contents file) (buffer-string)))
-             (dir sly-flymake-fasl-directory)
-             (name (format "%s-%s-" (file-name-base file)
-                           (substring (secure-hash 'sha1 text) 0 12)))
-             (load-text `(cl:with-input-from-string (cl-user::s cl-user::text)
-                           (cl:load cl-user::s))))
-        `(cl:unless (cl:find-package ,package)
-           (cl:let ((cl-user::text ,text))
-             ,(if (not dir)
-                  load-text
-                `(cl:handler-case
-                     (cl:let* ((cl-user::fasl
-                                (cl:merge-pathnames
-                                 (cl:concatenate 'cl:string ,name
-                                                 (cl:remove-if-not (cl:function cl:alphanumericp)
-                                                                   (cl:lisp-implementation-version))
-                                                 ".fasl")
-                                 ,(if (stringp dir)
-                                      `(cl:pathname ,(file-name-as-directory dir))
-                                    '(cl:merge-pathnames ".cache/sly-flymake/"
-                                                         (cl:user-homedir-pathname)))))
-                               (cl-user::src (cl:make-pathname :type "lisp" :defaults cl-user::fasl)))
-                       (cl:unless (cl:probe-file cl-user::fasl)
-                         (cl:ensure-directories-exist cl-user::fasl)
-                         (cl:with-open-file (cl-user::out cl-user::src :direction :output
-                                                          :if-exists :supersede)
-                           (cl:write-string cl-user::text cl-user::out))
-                         (cl:let ((cl:*standard-output* (cl:make-broadcast-stream))
-                                  (cl:*error-output* (cl:make-broadcast-stream)))
-                           (cl:unless (cl:compile-file cl-user::src :output-file cl-user::fasl)
-                             (cl:error "Compile-file failed"))))
-                       (cl:load cl-user::fasl))
-                   (cl:error () ,load-text)))))))))
+See `sly-cl-forms-load-form'; the fasl goes to `sly-flymake-fasl-directory'."
+  (sly-cl-forms-load-form file package (sly-flymake--connection) sly-flymake-fasl-directory))
 
 (defun sly-flymake--remote-call (function &rest args)
   "Return a form that loads the Lisp side if needed, then calls FUNCTION.
@@ -221,21 +186,18 @@ Failures come back as (:failed MESSAGE), so a failed call never opens the
 debugger: that covers errors, stack and heap exhaustion (any
 `serious-condition'), and a Lisp other than SBCL."
   (let ((holes sly-flymake-typed-holes-file))
-    `(cl:handler-case
-         (cl:if (cl:not (cl:member :sbcl cl:*features*))
-                (cl:list :failed (cl:format cl:nil "slynk-flymake needs SBCL, but this Lisp is ~A"
-                                            (cl:lisp-implementation-type)))
-                (cl:progn
-                  ,(sly-flymake--load-form sly-flymake-lisp-file "SLYNK-FLYMAKE")
-                  ,@(when holes
-                      (list (sly-flymake--load-form holes "SLYNK-TYPED-HOLES")))
-                  (cl:funcall (cl:or (cl:find-symbol ,function "SLYNK-FLYMAKE")
-                                     (cl:error "SLYNK-FLYMAKE has no function ~A; is ~A out of date?"
-                                               ,function ,(file-name-nondirectory sly-flymake-lisp-file)))
-                              ,@args)))
-       (cl:serious-condition (cl-user::e)
-         (cl:list :failed (cl:or (cl:ignore-errors (cl:princ-to-string cl-user::e))
-                                 (cl:prin1-to-string (cl:type-of cl-user::e))))))))
+    (sly-cl-forms-guard
+     `(cl:if (cl:not (cl:member :sbcl cl:*features*))
+             (cl:list :failed (cl:format cl:nil "slynk-flymake needs SBCL, but this Lisp is ~A"
+                                         (cl:lisp-implementation-type)))
+             (cl:progn
+               ,(sly-flymake--load-form sly-flymake-lisp-file "SLYNK-FLYMAKE")
+               ,@(when holes
+                   (list (sly-flymake--load-form holes "SLYNK-TYPED-HOLES")))
+               (cl:funcall (cl:or (cl:find-symbol ,function "SLYNK-FLYMAKE")
+                                  (cl:error "SLYNK-FLYMAKE has no function ~A; is ~A out of date?"
+                                            ,function ,(file-name-nondirectory sly-flymake-lisp-file)))
+                           ,@args))))))
 
 (defun sly-flymake--form (text package clear &optional repl)
   `(cl:progn
@@ -246,10 +208,12 @@ debugger: that covers errors, stack and heap exhaustion (any
                                :repl (if repl 'cl:t 'cl:nil))))
 
 (defun sly-flymake--set-notes-form ()
-  `(cl:let ((cl-user::s (cl:and (cl:find-package "SLYNK-FLYMAKE")
-                                (cl:find-symbol "*REPORT-NOTES*" "SLYNK-FLYMAKE"))))
-     (cl:when cl-user::s
-       (cl:setf (cl:symbol-value cl-user::s) ,(if sly-flymake-report-notes 'cl:t 'cl:nil)))))
+  (sly-cl-forms-call
+   '(lambda (on)
+      (let ((s (and (find-package "SLYNK-FLYMAKE")
+                    (find-symbol "*REPORT-NOTES*" "SLYNK-FLYMAKE"))))
+        (when s (setf (symbol-value s) on))))
+   (if sly-flymake-report-notes 'cl:t 'cl:nil)))
 
 ;;;; REPL buffers: check only the input after the prompt
 
@@ -633,6 +597,35 @@ If nothing shows up, \\[sly-flymake-status] says why."
     (setq sly-flymake--pending nil)
     (unless (sly-flymake--mode-in-use-p)
       (sly-flymake--remove-global-hooks))))
+
+;;;; As a SLY contrib
+;;
+;; Add `sly-flymake' to `sly-contribs' (with this directory on `load-path'):
+;; each connection then loads slynk-flymake.lisp as a Slynk module, and
+;; Lisp buffers get `sly-flymake-mode'.
+
+(defun sly-flymake--require-module ()
+  "Load the Lisp side into this connection as a Slynk module, if it can."
+  (sly-cl-forms-require (list sly-flymake-lisp-file)))
+
+(defvar sly-flymake--path)
+
+(defun sly-flymake--define-contrib ()
+  ;; Through `eval' so this file compiles and loads without SLY (SLIME).
+  (eval '(define-sly-contrib sly-flymake
+           "Flymake diagnostics and typed holes from the connected Lisp."
+           (:on-load
+            (sly-cl-forms-contrib-hook #'sly-flymake--require-module)
+            (add-hook 'sly-editing-mode-hook #'sly-flymake-mode)
+            (sly-cl-forms-each-editing-buffer (lambda () (sly-flymake-mode 1))))
+           (:on-unload
+            (remove-hook 'sly-connected-hook #'sly-flymake--require-module)
+            (remove-hook 'sly-editing-mode-hook #'sly-flymake-mode)
+            (sly-cl-forms-each-editing-buffer (lambda () (sly-flymake-mode -1)))))
+        t)
+  (setq sly-flymake--path sly-flymake--dir))
+
+(with-eval-after-load 'sly (sly-flymake--define-contrib))
 
 (provide 'sly-flymake)
 ;;; sly-flymake.el ends here

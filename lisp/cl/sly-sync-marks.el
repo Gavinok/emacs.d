@@ -20,7 +20,10 @@
 ;; `above' puts the label on a line above instead; `left-fringe' and
 ;; `right-fringe' show green/amber bars on every definition.
 ;;
-;; Usage:  (load "/path/to/sly-sync-marks.el")   then M-x sly-sync-marks-mode
+;; Usage, as a SLY contrib (Lisp buffers then get `sly-sync-marks-mode'):
+;;   (add-to-list 'load-path "/path/to/this/directory")
+;;   (add-to-list 'sly-contribs 'sly-sync-marks 'append)
+;; or by hand: (require 'sly-sync-marks), then M-x sly-sync-marks-mode.
 ;; Hover a mark to see why.  `sly-sync-marks-next' (jump to the next
 ;; out-of-sync form) is unbound; bind it yourself, e.g.
 ;;   (keymap-set sly-editing-mode-map "C-c C-]" #'sly-sync-marks-next)
@@ -600,19 +603,19 @@ In the debugger, s, x and o step in, over and out."
   "Break in the debugger each time NAME is called, using SBCL's trace.
 HOW is :on, :off or :toggle; it runs (trace NAME :break t) or untraces."
   (sly-flymake--eval-async
-   `(cl:handler-case
-        (cl:let* ((cl:*read-eval* cl:nil)
-                  (cl-user::sym (cl:read-from-string ,name))
-                  (cl-user::on (cl:member cl-user::sym (cl:eval '(cl:trace)) :test (cl:function cl:equal))))
-          (cl:if ,(pcase how
-                    (:on 'cl:t) (:off 'cl:nil)
-                    (_ '(cl:not cl-user::on)))
-                 (cl:progn (cl:when cl-user::on (cl:eval (cl:list 'cl:untrace cl-user::sym)))
-                           (cl:eval (cl:list 'cl:trace cl-user::sym :break 'cl:t))
-                           (cl:format cl:nil "Will break on the next call to ~S" cl-user::sym))
-                 (cl:progn (cl:eval (cl:list 'cl:untrace cl-user::sym))
-                           (cl:format cl:nil "No longer breaking on ~S" cl-user::sym))))
-      (cl:error (cl-user::e) (cl:format cl:nil "Couldn't trace ~A: ~A" ,name cl-user::e)))
+   (sly-cl-forms-call
+    '(lambda (name how)
+       (handler-case
+           (let* ((sym (let ((*read-eval* nil)) (read-from-string name)))
+                  (on (member sym (eval '(trace)) :test #'equal)))
+             (if (case how (:on t) (:off nil) (t (not on)))
+                 (progn (when on (eval (list 'untrace sym)))
+                        (eval (list 'trace sym :break t))
+                        (format nil "Will break on the next call to ~S" sym))
+                 (progn (eval (list 'untrace sym))
+                        (format nil "No longer breaking on ~S" sym))))
+         (error (e) (format nil "Couldn't trace ~A: ~A" name e))))
+    name how)
    (lambda (r) (message "%s" (if (stringp r) r (or (plist-get r :failed) r))))))
 
 (defun sly-sync-marks-action-break (&optional ov)
@@ -675,15 +678,16 @@ Asks which when NAME is both, and confirms first.  A variable is made
 unbound, so re-evaluating its `defvar' sets it again."
   (interactive (list (sly-read-symbol-name "Undefine: " t)))
   (let* ((kinds (sly-eval
-                 `(cl:let ((cl-user::s (slynk::parse-symbol ,name)))
-                    (cl:when cl-user::s
-                      (cl:remove cl:nil
-                                 (cl:list (cl:and (cl:fboundp cl-user::s)
-                                                  (cl:if (cl:macro-function cl-user::s)
-                                                         "macro" "function"))
-                                          (cl:and (cl:boundp cl-user::s)
-                                                  (cl:not (cl:constantp cl-user::s))
-                                                  "variable")))))))
+                 (sly-cl-forms-call
+                  '(lambda (name)
+                     (let ((s (slynk::parse-symbol name)))
+                       (when s
+                         (remove nil
+                                 (list (and (fboundp s)
+                                            (if (macro-function s) "macro" "function"))
+                                       (and (boundp s) (not (constantp s))
+                                            "variable"))))))
+                  name)))
          (kind (cond ((null kinds)
                       (user-error "%s has no function, macro or variable in the Lisp" name))
                      ((cdr kinds)
@@ -876,6 +880,34 @@ The header is the operator, name and lambda list."
     (sly-sync-marks--clear)
     (unless (sly-sync-marks--mode-in-use-p)
       (sly-sync-marks--remove-global))))
+
+;;;; As a SLY contrib
+;;
+;; Add `sly-sync-marks' to `sly-contribs' (with this directory on
+;; `load-path'): Lisp buffers then get `sly-sync-marks-mode'.
+
+(defun sly-sync-marks--require-module ()
+  "Load the Lisp side (slynk-flymake) into this connection, if it can."
+  (sly-cl-forms-require (list sly-flymake-lisp-file)))
+
+(defvar sly-sync-marks--path)
+
+(defun sly-sync-marks--define-contrib ()
+  ;; Through `eval' so this file compiles and loads without SLY.
+  (eval '(define-sly-contrib sly-sync-marks
+           "Mark forms that differ from what the Lisp is running."
+           (:on-load
+            (sly-cl-forms-contrib-hook #'sly-sync-marks--require-module)
+            (add-hook 'sly-editing-mode-hook #'sly-sync-marks-mode)
+            (sly-cl-forms-each-editing-buffer (lambda () (sly-sync-marks-mode 1))))
+           (:on-unload
+            (remove-hook 'sly-connected-hook #'sly-sync-marks--require-module)
+            (remove-hook 'sly-editing-mode-hook #'sly-sync-marks-mode)
+            (sly-cl-forms-each-editing-buffer (lambda () (sly-sync-marks-mode -1)))))
+        t)
+  (setq sly-sync-marks--path (file-name-directory sly-flymake-lisp-file)))
+
+(with-eval-after-load 'sly (sly-sync-marks--define-contrib))
 
 (provide 'sly-sync-marks)
 ;;; sly-sync-marks.el ends here

@@ -254,8 +254,8 @@
 
 (ert-deftest sly-flymake-test-remote-call-catches-serious-conditions ()
   (let ((form (sly-flymake--remote-call "CHECK-BUFFER" "x" "CL-USER")))
-    (should (eq (car form) 'cl:handler-case))
-    (should (assq 'cl:serious-condition (cddr form)))
+    ;; The guard's lambda goes as text (see `sly-cl-forms-guard').
+    (should (string-match-p "(serious-condition (e)" (prin1-to-string form)))
     (should (string-match-p ":sbcl" (prin1-to-string form)))))
 
 (ert-deftest sly-flymake-test-remote-forms-intern-nothing-in-user-package ()
@@ -921,11 +921,24 @@ Hidden marks are reset."
   (with-temp-buffer
     (insert-file-contents (expand-file-name "typed-completion.el"
                                             (file-name-directory (locate-library "sly-flymake-test"))))
-    (should-not (search-forward "(cl:let ((f " nil t))
+    (should-not (search-forward "cl-user::" nil t))
     (goto-char (point-min))
-    (should-not (search-forward "(cl:lambda (s)" nil t))
-    (goto-char (point-min))
-    (should (search-forward "cl-user::f" nil t))))
+    (should (search-forward "(sly-cl-forms-call" nil t))))
+
+(ert-deftest sly-flymake-test-cl-forms-sbcl-interns-nothing-in-cl-user ()
+  "Lambdas sent with `sly-cl-forms-call' leave no symbols in CL-USER."
+  (sly-flymake-test--with-sbcl
+    (let ((r (sly-flymake-test--run-in-sbcl
+              `(cl:let ((cl-user::before (cl:let ((n 0)) (cl:do-symbols (s "CL-USER") (cl:incf n)) n)))
+                 (cl:list ,(sly-cl-forms-call '(lambda (x) (let ((slyfly-tmp-var (* 2 x))) slyfly-tmp-var)) 21)
+                          ,(sly-cl-forms-guard '(cl:error "boom"))
+                          (cl:find-symbol "SLYFLY-TMP-VAR" "CL-USER")
+                          (cl:= cl-user::before
+                                (cl:let ((n 0)) (cl:do-symbols (s "CL-USER") (cl:incf n)) n)))))))
+      (should (equal (nth 0 r) 42))
+      (should (equal (nth 1 r) '(:failed "boom")))
+      (should-not (nth 2 r))
+      (should (eq (nth 3 r) t)))))
 
 (ert-deftest sly-flymake-test-sync-act-sbcl-loaded-source-not-loaded ()
   (sly-flymake-test--with-sbcl

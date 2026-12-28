@@ -159,9 +159,12 @@ value without running it; T really evaluates it (as C-c C-c would); NIL is a rea
             (read stream t nil t)
             (let ((*read-suppress* t)) (read stream t nil t) (values))))))
 
-(defun make-source-readtable (map)
-  (let* ((base (copy-readtable nil))
-         (rt (copy-readtable nil)))
+(defun make-source-readtable (map &optional (source *readtable*))
+  "A copy of SOURCE that records where each form starts in MAP.
+SOURCE defaults to the readtable in effect: inside a SLY request that is the
+one SLY picked for the buffer (`slynk:*readtable-alist*', sly-named-readtables)."
+  (let* ((base (copy-readtable source))
+         (rt (copy-readtable source)))
     (when (eq *read-eval-mode* :placeholder)
       (set-dispatch-macro-character #\# #\. #'read-eval-placeholder rt)
       (set-dispatch-macro-character #\# #\. #'read-eval-placeholder base))
@@ -256,6 +259,19 @@ Second value is true when no such package exists and CL-USER is used instead."
 (defun guess-package (name)
   (values (resolve-package name)))
 
+(defun in-readtable-form-p (form)
+  "True for (IN-READTABLE NAME), whichever package IN-READTABLE was read into."
+  (and (consp form) (symbolp (car form)) (consp (cdr form))
+       (string= (symbol-name (car form)) "IN-READTABLE")))
+
+(defun find-named-readtable (name)
+  "The readtable named-readtables knows as NAME, or NIL.
+NIL too when named-readtables isn't loaded: we never load it ourselves."
+  (loop for pkg in '("EDITOR-HINTS.NAMED-READTABLES" "NAMED-READTABLES")
+        for f = (and (find-package pkg) (find-symbol "FIND-READTABLE" pkg))
+        when (and f (fboundp f))
+          return (ignore-errors (funcall f name))))
+
 (defun read-toplevel-forms (text initial map)
   "Returns (values tls diags scratch-packages)."
   (let ((rt (make-source-readtable map))
@@ -300,6 +316,13 @@ Second value is true when no such package exists and CL-USER is used instead."
                                      (and d (setf (gethash d scratch) (package-from-defpackage (car d) (cdr d))))))))
                       (cond (pkg (setf target pkg *package* (scratch-for pkg)))
                             (t (err start end "Package ~A does not exist in the Lisp image yet; load its DEFPACKAGE to check the rest of this buffer"
+                                    (second form))
+                               (return)))))
+                  ;; Like IN-PACKAGE: the rest of the buffer reads with that readtable.
+                  (when (in-readtable-form-p form)
+                    (let ((named (find-named-readtable (second form))))
+                      (cond (named (setf *readtable* (make-source-readtable map named)))
+                            (t (err start end "Readtable ~A is not known to the Lisp image; load the system that defines it (and named-readtables) to check the rest of this buffer"
                                     (second form))
                                (return)))))))
               next))))
@@ -1210,3 +1233,66 @@ LOADED-DATE is the file date recorded when it was loaded; SNAP-NAME the
                               (src (list :none "Evaluated directly (REPL or C-M-x); no source was kept"))
                               (t (list :none "SBCL recorded no source for this definition")))))))))))
         (dolist (e scratch-all) (ignore-errors (delete-package (cdr e))))))))
+
+
+;;;; ------------------------------------------------------------------
+;;;; Keeping slynk's indentation cache away from scratch packages.
+;;;;
+;;;; Slynk's indentation thread walks LIST-ALL-PACKAGES and calls FIND-SYMBOL
+;;;; on each, while checks make and delete scratch packages in other threads:
+;;;; a package deleted in between signals PACKAGE-DOES-NOT-EXIST in that
+;;;; thread.  And since every check changes the set of packages, slynk would
+;;;; also rescan every symbol in the image after each one.
+
+(defun scratch-package-p (package)
+  "True for our scratch packages, and for deleted packages (no name)."
+  (let ((name (package-name package)))
+    (or (null name) (eql 0 (search "SLYNK-FLYMAKE-SCRATCH-" name)))))
+
+(defun real-packages ()
+  (remove-if #'scratch-package-p (list-all-packages)))
+
+(defun slynk-fn (name)
+  "Slynk's function NAME, or NIL when slynk isn't loaded."
+  (let* ((pkg (find-package :slynk))
+         (sym (and pkg (find-symbol name pkg))))
+    (and sym (fboundp sym) sym)))
+
+(defun install-slynk-indentation-guards ()
+  (let ((symbol-packages (slynk-fn "SYMBOL-PACKAGES"))
+        (need-full (slynk-fn "NEED-FULL-INDENTATION-UPDATE-P"))
+        (handle (slynk-fn "HANDLE-INDENTATION-CACHE-REQUEST"))
+        (cached-packages (slynk-fn "CONNECTION-INDENTATION-CACHE-PACKAGES")))
+    (when symbol-packages
+      (sb-int:encapsulate
+       symbol-packages 'slynk-flymake
+       (lambda (fn symbol)
+         (declare (ignore fn))
+         (let ((string (string symbol)))
+           (loop for p in (real-packages)
+                 when (eq symbol (handler-case (find-symbol string p)
+                                   (package-error () nil)))
+                   collect p)))))
+    (when (and need-full cached-packages)
+      (sb-int:encapsulate
+       need-full 'slynk-flymake
+       (lambda (fn connection)
+         (declare (ignore fn))
+         (set-difference (real-packages) (funcall cached-packages connection)))))
+    (when handle
+      (sb-int:encapsulate
+       handle 'slynk-flymake
+       (lambda (fn connection request)
+         (unless (and (consp request)
+                      (string= (string (car request)) "SYNC-INDENTATION")
+                      (packagep (second request))
+                      (scratch-package-p (second request)))
+           ;; A package can still vanish under DO-ALL-SYMBOLS; just scan again.
+           (loop repeat 3
+                 do (handler-case (return (funcall fn connection request))
+                      (package-error () nil)))))))))
+
+(install-slynk-indentation-guards)
+
+;; Slynk module: `slynk-require' checks for this (see sly-cl-forms-require).
+(provide :slynk-flymake)

@@ -645,3 +645,6 @@ match that fits, the way rust-analyzer weighs relevance.")
 ;;; Make the functions callable as SWANK:... / SLYNK:... names is not
 ;;; needed: both editors can call TYPED-COMPLETION:FOO directly, since
 ;;; they evaluate the form they send.  Nothing to install.
+
+;; Slynk module: `slynk-require' checks for this (see sly-cl-forms-require).
+(provide :typed-completion)

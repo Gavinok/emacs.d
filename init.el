@@ -1037,6 +1037,32 @@ If given, use INITIAL as the starting point of the query."
   :after diff-hl
   :config (branch-review-diff-hl-mode))
 
+(use-package branch-review-org
+  :load-path "lisp/branch-review/"
+  :commands (branch-review-org-open
+             branch-review-org-capture
+             branch-review-org-next-finding
+             branch-review-org-prev-finding
+             branch-review-org-mode)
+  :hook (org-mode . branch-review-org-maybe-enable)
+  :bind (:map vc-prefix-map
+              ("o" . branch-review-org-open)
+              ("c" . branch-review-org-capture)))
+
+(use-package branch-review-agent
+  :load-path "lisp/branch-review/"
+  :commands (branch-review-org-dispatch
+             branch-review-org-send
+             branch-review-org-set-shell))
+
+(use-package branch-review-github
+  :load-path "lisp/branch-review/"
+  :commands (branch-review-github-post-review))
+
+(use-package branch-review-reanchor
+  :load-path "lisp/branch-review/"
+  :commands (branch-review-reanchor-buffer))
+
 ;;; EAT AND ESHELL
 (use-package eat
   :ensure t
@@ -1463,7 +1489,16 @@ If given, use INITIAL as the starting point of the query."
   (setf (alist-get 'purescript-mode apheleia-mode-alist) '(iris))
   ;; Setup auto formatting for haskell
   (add-to-list 'apheleia-formatters '(fourmolu "fourmolu"))
-  (setf (alist-get 'haskell-mode apheleia-mode-alist) '(fourmolu)))
+  (setf (alist-get 'haskell-mode apheleia-mode-alist) '(fourmolu))
+  ;; The elisp formatters turn on the buffer's major mode in a scratch
+  ;; buffer just to indent.  Skip its hooks, or flymake, sly, eglot...
+  ;; start up there on every save (the indent settings are copied over).
+  ;; `delay-mode-hooks' binds a buffer-local var, so bind it in scratch.
+  (defun my/apheleia-without-mode-hooks (fn &rest args)
+    (with-current-buffer (plist-get args :scratch)
+      (delay-mode-hooks (apply fn args))))
+  (dolist (f '(apheleia-indent-lisp-buffer apheleia-reformat-bibtex-buffer))
+    (advice-add f :around #'my/apheleia-without-mode-hooks)))
 
 ;;; Languages
 (use-package extra-languages
@@ -1929,36 +1964,16 @@ project's own spago (the system one is too old)."
     (let ((default-directory (or dir
                                  default-directory)))
       (async-shell-command "docker run -it -v ./:/app/ fukamachi/qlot:latest install && chmod -R 777 /app/.qlot")))
-  (use-package typed-completion
-    :load-path "lisp/cl"      ; both files live at ~/.emacs.d/
-    :after sly
-    :config
-    (typed-completion-sly-setup)
-
-    (defvar my/typed-completion-lisp-file
-      (locate-user-emacs-file "lisp/cl/typed-completion.lisp"))
-
-    (defun my/typed-completion-inject ()
-      "Load typed-completion.lisp into the freshly connected Lisp (SBCL only)."
-      (when (equal (sly-lisp-implementation-type) "SBCL")
-        (sly-eval-async
-            `(cl:unless (cl:find-package "TYPED-COMPLETION")
-                        (cl:load ,(expand-file-name my/typed-completion-lisp-file))
-                        t)
-          (lambda (_) (message "typed-completion loaded into %s"
-                               (sly-connection-name))))))
-
-    (add-hook 'sly-connected-hook #'my/typed-completion-inject))
-  (use-package sly-flymake
-    :load-path "lisp/cl"
-    :after sly
-    :commands (sly-flymake-mode sly-flymake-status)
-    :hook (sly-editing-mode . sly-flymake-mode))
-  (use-package sly-sync-marks
-    :load-path "lisp/cl"
-    :after sly
-    :commands (sly-sync-marks-mode)
-    :hook (sly-editing-mode . sly-sync-marks-mode)))
+  ;; Our SLY contribs (lisp/cl).  SLY requires and enables them on each
+  ;; connection, and they load their Lisp side into SBCL images as Slynk
+  ;; modules (or by sending the text when the Lisp can't see these files).
+  ;;   sly-flymake         Flymake diagnostics and typed holes
+  ;;   sly-sync-marks      marks forms that differ from what the Lisp runs
+  ;;   sly-affected-tests  rerun only the FiveAM tests a change reaches
+  ;;   typed-completion    completion ranked by SBCL's type inference
+  (add-to-list 'load-path (locate-user-emacs-file "lisp/cl"))
+  (setq sly-contribs '(sly-fancy sly-flymake sly-sync-marks
+                                 sly-affected-tests typed-completion)))
 ;; (use-package inf-lisp
 ;;   :custom (inferior-lisp-program (concat "mise exec -- miser -l "  ros-config " -i")))
 
@@ -2306,7 +2321,8 @@ found by text property.  Point may be in the code or on the label."
 (use-package desktop
   :custom
   (desktop-restore-frames nil)
-  (desktop-modes-not-to-save '(tags-table-mode exwm-mode)))
+  (desktop-modes-not-to-save '(tags-table-mode exwm-mode))
+  :init (desktop-save-mode +1))
 ;;; Better PDFs
 ;;https://github.com/politza/pdf-tools
 ;; annotate pdfs with c-c c-a
