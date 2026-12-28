@@ -13,13 +13,14 @@ It has three parts, and none of them knows about conc:
 ## Loading it
 
 ```elisp
-(add-to-list 'load-path "/path/to/sly-inline-images/")
-(add-to-list 'sly-contribs 'sly-pictures)   ; before M-x sly
+(add-to-list 'load-path "/path/to/lisp/cl/")               ; for sly-cl-forms
+(add-to-list 'load-path "/path/to/lisp/cl/sly-pictures/")
+(add-to-list 'sly-contribs 'sly-pictures 'append)          ; before M-x sly
 ```
 
-SLY loads the contrib with its others and loads `slynk-pictures` (and `picture`) into the Lisp through ASDF from the same folder. This works with both of slynk's loading methods (ASDF and slynk-loader).
+SLY loads the contrib with its others, and each connection loads `slynk-pictures` (and `picture`) as a Slynk module from the same folder, with either of slynk's loading methods (ASDF and slynk-loader). If the Lisp can't see or load those files (Docker, another host), its REPL works as usual, without pictures.
 
-To use only the image library, without SLY: `(push #p"/path/to/sly-inline-images/" asdf:*central-registry*)` then `(asdf:load-system :picture)`.
+To use only the image library, without SLY: `(push #p"/path/to/lisp/cl/sly-pictures/" asdf:*central-registry*)` then `(asdf:load-system :picture)`.
 
 Then try `demo.lisp`: `(load ".../demo.lisp")` and `(in-package :picture-demo)`. The comments in it list forms to type.
 

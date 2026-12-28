@@ -23,11 +23,14 @@
 ;;
 ;; Setup:
 ;;
-;;   (add-to-list 'load-path "/path/to/sly-pictures/")
-;;   (add-to-list 'sly-contribs 'sly-pictures)   ; before M-x sly
+;;   (add-to-list 'load-path "/path/to/lisp/cl/")               ; sly-cl-forms
+;;   (add-to-list 'load-path "/path/to/lisp/cl/sly-pictures/")
+;;   (add-to-list 'sly-contribs 'sly-pictures 'append)   ; before M-x sly
 ;;
 ;; SLY loads it with its other contribs (it needs sly-mrepl, which SLY puts
-;; on the load path then).
+;; on the load path then).  Each connection loads slynk-pictures.lisp as a
+;; Slynk module; if the Lisp can't see or load that file (Docker, another
+;; host), its REPL works as usual, without pictures.
 ;;
 ;; Bindings.  The only bindings this file makes are on the pictures
 ;; themselves (`sly-pictures-image-map', a text-property keymap, like
@@ -48,19 +51,28 @@
 
 (require 'sly)
 (require 'cl-lib)
+(require 'sly-cl-forms)
+
+(defconst sly-pictures--lisp-file
+  (expand-file-name "slynk-pictures.lisp"
+                    (file-name-directory (or load-file-name buffer-file-name)))
+  "The Lisp side; it loads the PICTURE library from the same directory.")
 
 (define-sly-contrib sly-pictures
   "Lisp values as pictures in the SLY REPL."
   (:authors "Gavin Jaeger-Freeborn")
   (:sly-dependencies sly-mrepl)
-  (:slynk-dependencies slynk-pictures)
+  ;; No :slynk-dependencies: SLY would signal an error on connecting to a
+  ;; Lisp that can't load the module.
   (:on-load
    (advice-add 'sly-mrepl--make-result-button :around #'sly-pictures--result-button)
    (add-hook 'sly-mrepl-hook #'sly-pictures--configure)
-   (add-hook 'kill-emacs-hook #'sly-pictures--cleanup))
+   (add-hook 'kill-emacs-hook #'sly-pictures--cleanup)
+   (sly-cl-forms-contrib-hook #'sly-pictures--require-module))
   (:on-unload
    (advice-remove 'sly-mrepl--make-result-button #'sly-pictures--result-button)
-   (remove-hook 'sly-mrepl-hook #'sly-pictures--configure)))
+   (remove-hook 'sly-mrepl-hook #'sly-pictures--configure)
+   (remove-hook 'sly-connected-hook #'sly-pictures--require-module)))
 
 
 (defgroup sly-pictures nil
@@ -298,6 +310,8 @@ buffer and file go away."
 (defun sly-pictures-refresh ()
   "Redraw every live picture."
   (interactive)
+  (unless (sly-pictures--loaded-p)
+    (user-error "This Lisp hasn't loaded slynk-pictures"))
   (sly-eval-async '(picture:refresh)))
 
 ;;; Setup
@@ -308,13 +322,23 @@ buffer and file go away."
         (apply #'format "#%02x%02x%02x" (mapcar (lambda (c) (ash c -8)) rgb))
       "#ffffff")))
 
+(defun sly-pictures--loaded-p ()
+  "Non-nil if this connection's Lisp has the slynk-pictures module."
+  (member "SLYNK-PICTURES" (sly-lisp-modules)))
+
+(defun sly-pictures--require-module ()
+  "Load the Lisp side into this connection, if it can, and configure it."
+  (sly-cl-forms-require (list sly-pictures--lisp-file) 'any-lisp)
+  (sly-pictures--configure))
+
 (defun sly-pictures--configure ()
-  "Tell the Lisp how to send pictures to this REPL."
-  (sly-eval-async
-      `(slynk-pictures:configure
-        :background ,(sly-pictures--color-hex (face-background 'default nil t))
-        :format ,(if (sly-pictures--canvas-p) :argb :ppm)
-        :live-limit ,sly-pictures-live-limit)))
+  "Tell the Lisp how to send pictures, if it has the Lisp side."
+  (when (sly-pictures--loaded-p)
+    (sly-eval-async
+        `(slynk-pictures:configure
+          :background ,(sly-pictures--color-hex (face-background 'default nil t))
+          :format ,(if (sly-pictures--canvas-p) :argb :ppm)
+          :live-limit ,sly-pictures-live-limit))))
 
 (defun sly-pictures--cleanup ()
   (dolist (f sly-pictures--all-files) (ignore-errors (delete-file f))))

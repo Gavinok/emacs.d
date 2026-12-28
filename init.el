@@ -1971,9 +1971,12 @@ project's own spago (the system one is too old)."
   ;;   sly-sync-marks      marks forms that differ from what the Lisp runs
   ;;   sly-affected-tests  rerun only the FiveAM tests a change reaches
   ;;   typed-completion    completion ranked by SBCL's type inference
+  ;;   sly-pictures        values drawn as live pictures in the REPL
   (add-to-list 'load-path (locate-user-emacs-file "lisp/cl"))
+  (add-to-list 'load-path (locate-user-emacs-file "lisp/cl/sly-pictures"))
   (setq sly-contribs '(sly-fancy sly-flymake sly-sync-marks
-                                 sly-affected-tests typed-completion)))
+                                 sly-affected-tests typed-completion
+                                 sly-pictures)))
 ;; (use-package inf-lisp
 ;;   :custom (inferior-lisp-program (concat "mise exec -- miser -l "  ros-config " -i")))
 

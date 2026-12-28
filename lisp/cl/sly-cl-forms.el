@@ -134,15 +134,19 @@ a hash of the text, and loads the text as source if that fails."
 (declare-function sly-to-lisp-filename "sly")
 (defvar sly-current-thread)
 
-(defun sly-cl-forms-require (files)
+(defun sly-cl-forms-require (files &optional any-lisp)
   "Load FILES, our Slynk modules, into the current SLY connection's Lisp.
 Each file is NAME.lisp and provides the module NAME; Slynk compiles it into
 its own fasl directory and reloads it when the source changes.  Only on
-SBCL, and quietly does nothing when the Lisp can't see the files (Docker,
-another host): `sly-cl-forms-load-form' then sends their text instead.
+SBCL unless ANY-LISP is non-nil, and quietly does nothing when the Lisp
+can't see the files (Docker, another host): `sly-cl-forms-load-form' then
+sends their text instead.
 Returns non-nil when they all loaded."
   (when (and (fboundp 'sly-connected-p) (sly-connected-p)
-             (equal (sly-lisp-implementation-type) "SBCL"))
+             ;; Nil while SLY is still connecting: contribs are enabled
+             ;; before it knows the Lisp, and `sly-connected-hook' runs after.
+             (sly-lisp-implementation-type)
+             (or any-lisp (equal (sly-lisp-implementation-type) "SBCL")))
     (setq files (cl-remove-if (lambda (f) (member (upcase (file-name-base f)) (sly-lisp-modules)))
                               files))
     (or (null files)
