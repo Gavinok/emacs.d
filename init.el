@@ -2152,7 +2152,40 @@ Used to see multiline flymake errors"
   ;; (setq separedit-continue-fill-column t)
   ;; (setq separedit-write-file-when-execute-save t)
   ;; (setq separedit-remove-trailing-spaces-in-comment t)
-  )
+
+  (defun my/agent-shell-edit-block ()
+    "Open the agent-shell code block at point in its language's mode.
+agent-shell renders ``` fences as a \"LANG ⧉\" label, so the block is
+found by text property.  Point may be in the code or on the label."
+    (interactive)
+    (require 'separedit)                ; `separedit-get-lang-mode'
+    (let* ((body 'agent-shell-markdown-source-block-body)
+           (pos (if (get-text-property (point) body)
+                    (point)
+                  (text-property-any (point)
+                                     (next-single-property-change
+                                      (point) 'agent-shell-markdown-source-block-rendered
+                                      nil (point-max))
+                                     body t)))
+           (src (or (and pos (get-text-property pos 'agent-shell-markdown-source))
+                    (user-error "Not on a code block")))
+           (beg (previous-single-property-change (1+ pos) body nil (point-min)))
+           (end (next-single-property-change pos body nil (point-max)))
+           (lang (and (string-match "```+[ \t]*\\([^ \t\n`]+\\)" src)
+                      (match-string 1 src)))
+           (mode (or (and lang (separedit-get-lang-mode lang)) #'normal-mode))
+           (read-only (get-text-property pos 'read-only))
+           (edit-indirect-guess-mode-function
+            (lambda (&rest _)
+              (funcall mode)
+              (setq buffer-read-only read-only))))
+      (edit-indirect-region beg end t)))
+
+  (with-eval-after-load 'agent-shell     ; also loads agent-shell-viewport
+    (dolist (map (list agent-shell-mode-map
+                       agent-shell-viewport-edit-mode-map
+                       agent-shell-viewport-view-mode-map))
+      (keymap-set map "C-c '" #'my/agent-shell-edit-block))))
 ;;;; Display hex colors in emacs
 (use-package rainbow-mode :ensure t :commands (rainbow-mode))
 

@@ -149,7 +149,13 @@ value without running it; T really evaluates it (as C-c C-c would); NIL is a rea
       (let ((feature (let ((*package* (find-package :keyword))
                            (*in-feature-expression* t))
                        (read stream t nil t))))
-        (if (eq (and (sb-int:featurep feature) t) (char= subchar #\+))
+        ;; FEATUREP warns "~S is no longer present in *FEATURES*" for SBCL's
+        ;; internal features (#+system-tlabs in SBCL's own sources, read for
+        ;; sync status).  Absent is the right answer; don't print it per read.
+        (if (eq (and (handler-bind ((warning #'muffle-warning))
+                       (sb-int:featurep feature))
+                     t)
+                (char= subchar #\+))
             (read stream t nil t)
             (let ((*read-suppress* t)) (read stream t nil t) (values))))))
 
