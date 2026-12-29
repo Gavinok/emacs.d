@@ -867,6 +867,48 @@ what it proved: after (unless x (return)), X is not NIL."
           (t (check-arg ty want (format nil "~a in THE" (short (third form))) (third form))
              (meet ty want)))))
 
+(defvar *go-tags* '() "The tags of the GOs walked so far in the innermost TAGBODY.")
+
+(defun walk-tagbody (form env)
+  "NIL, or no value at all when its end can't be reached, as in (loop (f))."
+  (let ((statements '()) (reached t) (tags '()))
+    (let ((*go-tags* '()) (*exit-env* nil))
+      ;; It may go round again after any SETQ in it.
+      (forget-narrowing (mutated-vars-1 (cdr form)) env)
+      (dolist (f (cdr form))
+        (cond ((atom f) (push (list :tag f) statements))
+              ((never-returns-p (walk f env)) (push '(:never-returns) statements))))
+      ;; Now that every GO is known.
+      (loop for (kind tag) in (nreverse statements)
+            do (cond ((eq kind :never-returns) (setf reached nil))
+                     ((not reached) (setf reached (go-to-p tag form)))))
+      (setf tags *go-tags*))
+    ;; Some may be to the tags of a TAGBODY around this one.
+    (setf *go-tags* (union tags *go-tags*))
+    (if reached (one-value +null+) +nil+)))
+
+(defun go-to-p (tag form)
+  "Can a (GO TAG) in the TAGBODY FORM run?  True if in doubt."
+  (or (member tag *go-tags*)
+      ;; Not everything is walked: look in the expansion too.
+      (let ((expansion (if (tree-find-if (lambda (x) (member x *opaque-macros*)) form)
+                           :unknown
+                           (handler-case (expand-all form) (error () :unknown)))))
+        (or (eq expansion :unknown)
+            (tree-find-if (lambda (x) (and (consp x) (eq (car x) 'go) (consp (cdr x)) (eql (second x) tag)))
+                          expansion)))))
+
+(defun tree-find-if (test tree)
+  "Is TEST true of TREE, or of a list or atom in it?  Code may be circular."
+  (let ((seen (make-hash-table :test 'eq)))
+    (labels ((look (x)
+               (cond ((funcall test x) t)
+                     ((atom x) nil)
+                     ((gethash x seen) nil)
+                     (t (setf (gethash x seen) t)
+                        (or (look (car x)) (look (cdr x)))))))
+      (look tree))))
+
 (defun walk-compound (op form env)
   (case op
     ((quote) (one-value (type-of-value (second form))))
@@ -914,12 +956,8 @@ what it proved: after (unless x (return)), X is not NIL."
            (cell (assoc (second form) *blocks*)))
        (when cell (push result (cdr cell)))
        +nil+))
-    ((tagbody) (let ((*exit-env* nil))
-                 ;; It may go round again after any SETQ in it.
-                 (forget-narrowing (mutated-vars-1 (cdr form)) env)
-                 (dolist (f (cdr form)) (when (consp f) (walk f env))))
-     (one-value +null+))
-    ((go) +nil+)
+    ((tagbody) (walk-tagbody form env))
+    ((go) (pushnew (second form) *go-tags*) +nil+)
     ((flet labels)
      ;; local functions: walked for errors, called as DYNAMIC
      (let ((*local-fns* (append (mapcar #'car (second form)) *local-fns*)))

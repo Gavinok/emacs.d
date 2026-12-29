@@ -673,6 +673,28 @@ Positions point at the argument, and SBCL's own type warnings aren't repeated."
       ;; A list plus 1: from us or from SBCL, whose diagnostic replaces ours.
       (should (plist-get result :diagnostics)))))
 
+(ert-deftest sly-flymake-test-sbcl-type-endless-loop ()
+  "A loop with no way out never returns; one with a RETURN only returns that."
+  (sly-flymake-test--with-sbcl
+    (let* ((cases '(("(loop (print x))" . "nil")
+                    ("(loop (when x (return 5)))" . "(integer 5 5)")
+                    ("(loop (when x (return)))" . "null")
+                    ("(loop for i in x do (print i))" . "null")
+                    ("(loop for i in x when i return 5)" . "(or null (integer 5 5))")
+                    ("(tagbody (error \"no\") b)" . "nil")
+                    ("(tagbody a (when x (go b)) (go a) b)" . "null")
+                    ;; A GO where the checker itself doesn't look.
+                    ("(tagbody (macrolet ((m () '(go b))) (m)) (error \"no\") b)" . "null")))
+           (text (mapconcat (lambda (c) (format "(defun f (x) %s)" (car c))) cases "\n"))
+           (hints (plist-get (with-temp-buffer
+                               (setq sly-flymake-hints-function #'ignore)
+                               (sly-flymake-test--run-in-sbcl (sly-flymake--form text "CL-USER" nil)))
+                             :hints)))
+      (should (equal (mapcar #'cdr cases)
+                     (mapcar (lambda (h) (plist-get h :label))
+                             (sort (cl-remove-if-not (lambda (h) (eq (plist-get h :kind) :return)) hints)
+                                   (lambda (a b) (< (plist-get a :at) (plist-get b :at))))))))))
+
 (ert-deftest sly-flymake-test-sbcl-type-unknown-reasons ()
   "An unknown type comes with what to declare to make it known."
   (sly-flymake-test--with-sbcl

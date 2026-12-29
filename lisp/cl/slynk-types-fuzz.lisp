@@ -39,7 +39,7 @@
          (new (n) (loop repeat n collect (new-variable))))
     (if (<= depth 0)
         (leaf vars)
-        (ecase (random 38 *random*)
+        (ecase (random 42 *random*)
           ((0 1 2) `(values ,@(loop repeat (random 4 *random*) collect (form))))
           ((3 4) `(if ,(form) ,(form) ,(form)))
           (5 (let ((v (new-variable))) `(let ((,v ,(form))) ,(form (cons v vars)))))
@@ -88,6 +88,23 @@
                    (declare (type ,(pick '(integer string t list)) ,v)
                             (type ,(pick '(integer list (or null integer))) ,w))
                    ,(form (list* v w vars)))))
+          ;; Each of these ends: it goes back at most once, or leaves.
+          (38 `(loop ,(form) (when ,(form) (return ,(form))) (return ,(form))))
+          (39 (let ((v (new-variable)))
+                `(loop for ,v in '(1 2) ,(pick '(when unless)) ,(form (cons v vars))
+                       ;; A type error in one that never runs would be
+                       ;; reported for the whole LOOP, which does return.
+                       ,@(ecase (random 3 *random*)
+                           (0 `(,(pick '(collect return count)) ,(form (cons v vars))))
+                           (1 `(append (list ,(form (cons v vars)))))
+                           (2 `(,(pick '(maximize sum)) ,(pick '(7 2.5))))))))
+          (40 (destructuring-bind (a b n) (new 3)
+                `(let ((,n 0))
+                   (tagbody ,(form) (when ,(form) (go ,b))
+                      ,a ,(form) (when (> (incf ,n) 1) (go ,b)) (go ,a)
+                      ,b ,(form)))))
+          (41 (let ((b (new-variable)))
+                `(block ,b (tagbody (when ,(form) (return-from ,b ,(form))) (return-from ,b ,(form))))))
           (37 `(the ,(pick '(integer (values integer string) (values list integer) string)) ,(form)))))))
 
 (defun compiled (name body)
