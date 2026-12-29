@@ -309,12 +309,14 @@ NIL too when named-readtables isn't loaded: we never load it ourselves."
                        (start (if range (car range) (form-start text before)))
                        (end (file-position s)))
                   (push (make-tl :form form :start start :end end :target target :scratch *package*) tls)
-                  (when (and (consp form) (eq (car form) 'defpackage) (consp (cdr form)))
+                  (when (and (consp form) (eq (car form) 'defpackage) (consp (cdr form))
+                             (typep (second form) '(or string symbol character)))
                     (push (cons (string (second form)) (cddr form)) defpackages))
                   (when (and (consp form) (eq (car form) 'in-package) (consp (cdr form)))
-                    (let ((pkg (or (find-package (second form))
-                                   (let ((d (assoc (string (second form)) defpackages :test #'string-equal)))
-                                     (and d (setf (gethash d scratch) (package-from-defpackage (car d) (cdr d))))))))
+                    (let ((pkg (and (typep (second form) '(or string symbol character))
+                                    (or (find-package (second form))
+                                        (let ((d (assoc (string (second form)) defpackages :test #'string-equal)))
+                                          (and d (setf (gethash d scratch) (package-from-defpackage (car d) (cdr d)))))))))
                       (cond (pkg (setf target pkg *package* (scratch-for pkg)))
                             (t (err start end "Package ~A does not exist in the Lisp image yet; load its DEFPACKAGE to check the rest of this buffer"
                                     (second form))
@@ -1124,6 +1126,8 @@ except for macros being expanded.  Later checks use the result."
 ;;;;  * loaded from this file (C-c C-k, ASDF): if the file
 ;;;;    on disk is the one that was loaded, compare with it -> :synced / :edited
 ;;;;    if the file was saved after loading              -> :file-saved
+;;;;  * the same text, but a macro or inline function in it
+;;;;    has changed since it was compiled                -> :stale
 ;;;; Lambda lists and slot names are compared too, to say what changed.
 
 (defun scratch-symbol-p (s)
@@ -1165,6 +1169,20 @@ except for macros being expanded.  Later checks use the result."
         (defmethod (values :method name))
         (defpackage (values :package name))))))
 
+(defun definition-name-p (kind name)
+  "Can NAME name a definition of KIND?  It is what is typed so far."
+  (case kind
+    ((:function :generic-function :method)
+     (or (symbolp name)
+         (and (consp name) (eq (car name) 'setf) (consp (cdr name)) (symbolp (second name)) (null (cddr name)))))
+    (:package (typep name '(or string symbol character)))
+    (t (symbolp name))))
+
+(defmacro as-written (form &optional default)
+  "The value of FORM, which takes apart what the user wrote, or DEFAULT if that is
+malformed.  Any other error is ours, and must not be hidden: see SYNC-STATUS."
+  `(handler-case ,form (error () ,default)))
+
 (defun ll-string (ll)
   (let ((*print-pretty* nil) (*print-case* :downcase))
     (prin1-to-string (loop for x in ll
@@ -1174,7 +1192,8 @@ except for macros being expanded.  Later checks use the result."
 
 (defun method-specializers (form)
   "Qualifiers and specializer classes of a DEFMETHOD form, or :unknown."
-  (let* ((rest (cddr form))
+  (as-written
+   (let* ((rest (cddr form))
          (qualifiers (loop while (and rest (atom (car rest))) collect (pop rest)))
          (ll (car rest)))
     (block nil
@@ -1184,10 +1203,20 @@ except for macros being expanded.  Later checks use the result."
                     collect (if (and (consp arg) (consp (cdr arg)))
                                 (let ((spec (second arg)))
                                   (if (symbolp spec) (or (find-class spec nil) (return :unknown)) (return :unknown)))
-                                (find-class t)))))))
+                                (find-class t))))))
+   (values '() :unknown)))
+
+(defun find-loaded-method (name form)
+  "The method that the DEFMETHOD FORM for NAME defined, :UNKNOWN or NIL."
+  (when (and (fboundp name) (typep (fdefinition name) 'generic-function))
+    (multiple-value-bind (qualifiers specs) (method-specializers form)
+      (cond ((eq specs :unknown) :unknown)
+            ;; FIND-METHOD gets an error for another number of arguments.
+            ((= (length specs)
+                (length (sb-mop:generic-function-argument-precedence-order (fdefinition name))))
+             (find-method (fdefinition name) qualifiers specs nil))))))
 
 (defun present-in-image (kind name form)
-  (ignore-errors
    (ecase kind
      (:function (and (fboundp name) (not (and (symbolp name) (macro-function name)))))
      (:macro (and (symbolp name) (macro-function name) t))
@@ -1197,42 +1226,35 @@ except for macros being expanded.  Later checks use the result."
      (:structure (or (structure-p name)
                      ;; (:type list) and (:type vector) structs leave no description,
                      ;; only their functions.
-                     (let ((ctor (find-symbol (format nil "MAKE-~A" (symbol-name name)) (symbol-package name))))
+                     (let ((ctor (and (symbol-package name)
+                                      (find-symbol (format nil "MAKE-~A" (symbol-name name)) (symbol-package name)))))
                        (and ctor (fboundp ctor)))))
      ((:class :condition) (and (find-class name nil) t))
      (:type (sb-ext:defined-type-name-p name))
      (:package (and (find-package name) t))
-     (:method (and (fboundp name)
-                   (typep (fdefinition name) 'generic-function)
-                   (multiple-value-bind (qualifiers specs) (method-specializers form)
-                     (or (eq specs :unknown)
-                         (find-method (fdefinition name) qualifiers specs nil))))))))
+     (:method (and (find-loaded-method name form) t))))
 
 (defun shape-mismatch (kind name form)
   "A sentence saying how the loaded definition's shape differs, or NIL."
-  (ignore-errors
-   (case kind
-     ((:function :macro)
-      (let ((loaded (sb-introspect:function-lambda-list name)) (here (third form)))
-        (unless (string-equal (ll-string loaded) (ll-string here))
-          (format nil "the loaded one takes ~A, this one takes ~A" (ll-string loaded) (ll-string here)))))
-     (:generic-function
-      (let ((loaded (sb-mop:generic-function-lambda-list (fdefinition name))) (here (third form)))
-        (unless (string-equal (ll-string loaded) (ll-string here))
-          (format nil "the loaded one takes ~A, this one takes ~A" (ll-string loaded) (ll-string here)))))
-     (:structure
-      (unless (structure-p name) (return-from shape-mismatch nil))
-      (let ((loaded (mapcar #'symbol-name (structure-slots name)))
-            (here (mapcar (lambda (sl) (symbol-name (if (consp sl) (car sl) sl)))
-                          (remove-if #'stringp (cddr form)))))
-        (unless (equal loaded here)
-          (format nil "the loaded one has slots ~(~{~A~^ ~}~), this one has ~(~{~A~^ ~}~)" loaded here))))
-     ((:class :condition)
-      (let ((loaded (mapcar (lambda (sd) (symbol-name (sb-mop:slot-definition-name sd)))
-                            (sb-mop:class-direct-slots (find-class name))))
-            (here (mapcar (lambda (sl) (symbol-name (if (consp sl) (car sl) sl))) (fourth form))))
-        (unless (equal loaded here)
-          (format nil "the loaded one has slots ~(~{~A~^ ~}~), this one has ~(~{~A~^ ~}~)" loaded here)))))))
+  (flet ((takes (loaded)
+           (let ((here (as-written (ll-string (third form)) :malformed)) (loaded (ll-string loaded)))
+             (unless (or (eq here :malformed) (string-equal loaded here))
+               (format nil "the loaded one takes ~A, this one takes ~A" loaded here))))
+         (slots (loaded specs)
+           (let ((here (as-written (mapcar (lambda (sl) (symbol-name (if (consp sl) (car sl) sl)))
+                                           (remove-if #'stringp specs))
+                                   :malformed)))
+             (unless (or (eq here :malformed) (equal loaded here))
+               (format nil "the loaded one has slots ~(~{~A~^ ~}~), this one has ~(~{~A~^ ~}~)" loaded here)))))
+    (case kind
+      ((:function :macro) (takes (sb-introspect:function-lambda-list name)))
+      (:generic-function (takes (sb-mop:generic-function-lambda-list (fdefinition name))))
+      (:structure (when (structure-p name)
+                    (slots (mapcar #'symbol-name (structure-slots name)) (as-written (cddr form)))))
+      ((:class :condition)
+       (slots (mapcar (lambda (sd) (symbol-name (sb-mop:slot-definition-name sd)))
+                      (sb-mop:class-direct-slots (find-class name)))
+              (as-written (fourth form)))))))
 
 (defun introspect-type (kind)
   (case kind
@@ -1241,7 +1263,7 @@ except for macros being expanded.  Later checks use the result."
 (defun definition-source (kind name)
   (let ((type (introspect-type kind)))
     (when type
-      (first (ignore-errors (sb-introspect:find-definition-sources-by-name name type))))))
+      (first (sb-introspect:find-definition-sources-by-name name type)))))
 
 (defun same-file-p (a b)
   (and a b
@@ -1262,11 +1284,6 @@ Second value: scratch packages to delete.  Third: alist (key . source text)."
               (push (cons key (subseq text (tl-start tl) (min (length text) (tl-end tl)))) texts)))))
       (values (nreverse out) scratch (nreverse texts)))))
 
-(defun read-file-text (file)
-  (with-open-file (s file)
-    (let ((str (make-string (file-length s))))
-      (subseq str 0 (read-sequence str s)))))
-
 (defvar *loaded-snapshot-texts* (make-hash-table :test 'equal)
   "Like *LOADED-SNAPSHOTS*, with each definition's source text instead of its form:
 namestring -> (file-date . ((kind . name) . text) ...).  For diffs.")
@@ -1281,18 +1298,127 @@ one the image had loaded, so edits saved later can still be compared against it.
       (format nil "~A · ~A" label (if (search "slots" shape) "slots" "args"))
       label))
 
+;;; Stale: the text is loaded, but it was compiled with an older version of a
+;;; macro or inline function.
+;;;
+;;; SBCL notes in compiled code which macros were expanded in it and which
+;;; functions it calls, and every piece of code has a serial number.  A macro
+;;; had to be there before the code that uses it: if it has the higher number,
+;;; it was defined again since.  That isn't enough to call it changed, as
+;;; compiling its file again gives it a new number too, so we remember a
+;;; fingerprint of the code, and the number it had when that last changed.
+;;;
+;;; A function that a macro's expander calls matters as well, but may come
+;;; later in the file, so there only a change that we saw counts.
+;;;
+;;; Not covered: variables that an expander reads, compiler macros, DEFTYPEs,
+;;; and expansions outside a function, as in (defvar *x* (mac)).
+
+(defvar *changes* (make-hash-table :test 'equal)
+  "(MACROP . NAME) -> (serial fingerprint changed), CHANGED being the serial number
+that the code had when its fingerprint last changed; 0 if we never saw that.")
+
+(defvar *change-cache* nil "While finding stale code: (MACROP . NAME) -> LAST-CHANGE's values.")
+
+(defun system-name-p (name)
+  "Is the function or macro NAME part of SBCL?"
+  (let* ((symbol (if (consp name) (second name) name))
+         (package (and (symbolp symbol) (symbol-package symbol))))
+    (or (null package)
+        (eq package (find-package :cl))
+        (eql 0 (search "SB-" (package-name package))))))
+
+(defun inline-p (name)
+  (cdr (assoc 'inline (nth-value 2 (sb-cltl2:function-information name)))))
+
+(defun loaded-codes (macrop name)
+  (cond (macrop (and (macro-function name) (function-codes (macro-function name))))
+        ((and (fboundp name) (not (and (symbolp name) (or (macro-function name) (special-operator-p name)))))
+         (function-codes (fdefinition name)))))
+
+(defun own-change (macrop name codes in-user-p)
+  "The serial number at which NAME, whose code is CODES, last changed.
+IN-USER-P: its code goes in that of its users, so it was there before them."
+  (if (null codes)
+      0
+      (let* ((key (cons macrop name)) (serial (reduce #'max codes :key #'code-serial))
+             (old (gethash key *changes*)))
+        (if (and old (= (first old) serial))
+            (third old)
+            ;; Added up, as methods come in any order.
+            (let ((fingerprint (reduce #'+ codes :key #'code-fingerprint)))
+              (third (setf (gethash key *changes*)
+                           (list serial fingerprint
+                                 (cond ((null old) (if in-user-p serial 0))
+                                       ((= (second old) fingerprint) (third old))
+                                       (t serial))))))))))
+
+(defun inlined-names (codes)
+  "What CODES got a copy of when compiled: a list of (MACROP . NAME)."
+  (let ((out '()))
+    (dolist (code codes (remove-duplicates out :test #'equal))
+      (multiple-value-bind (macros functions) (code-uses code)
+        (dolist (m macros) (unless (system-name-p m) (push (cons t m) out)))
+        (dolist (f functions)
+          (when (and (not (system-name-p f)) (inline-p f)) (push (cons nil f) out)))))))
+
+(defun last-change (macrop name)
+  "When the code that a use of the macro or inline function NAME is replaced with
+last changed, as a serial number, and the name of what changed then."
+  (let* ((key (cons macrop name)) (known (gethash key *change-cache*)))
+    (when known (return-from last-change (values (first known) (second known))))
+    (setf (gethash key *change-cache*) (list 0 name)) ; it may be recursive
+    (let* ((codes (loaded-codes macrop name))
+           (latest (own-change macrop name codes t)) (what name))
+      (flet ((consider (change cause)
+               (when (> change latest) (setf latest change what cause))))
+        (if macrop
+            (let ((seen (list name)))
+              (labels ((calls (codes)
+                         (dolist (code codes)
+                           (dolist (f (nth-value 1 (code-uses code)))
+                             ;; An inlined one is in CODES as it was.
+                             (unless (or (member f seen :test #'equal) (system-name-p f) (inline-p f))
+                               (push f seen)
+                               (let ((codes (loaded-codes nil f)))
+                                 (consider (own-change nil f codes nil) f)
+                                 (calls codes)))))))
+                (calls codes)))
+            ;; Its source goes in, and is expanded there.
+            (loop for (m . n) in (inlined-names codes)
+                  do (multiple-value-call #'consider (last-change m n)))))
+      (setf (gethash key *change-cache*) (list latest what))
+      (values latest what))))
+
+(defun stale-because (kind name form)
+  "If the loaded definition has an old version of a macro or inline function in it,
+returns (values name changed): that one, and what changed, itself or something it
+uses."
+  (let* ((codes (case kind
+                  ((:function :macro) (loaded-codes (eq kind :macro) name))
+                  (:method (let ((m (find-loaded-method name form)))
+                             (and m (not (eq m :unknown)) (method-codes m))))))
+         (serial (and codes (reduce #'min codes :key #'code-serial))))
+    (loop for (macrop . used) in (inlined-names codes)
+          do (multiple-value-bind (change what) (last-change macrop used)
+               (when (and (> change serial) (not (equal used name)))
+                 (return (values used what)))))))
+
 (defun sync-status (text package-name &key file buffer)
-  "One entry (start end status message label) per top-level definition in TEXT whose
-state in the image could be determined.  LABEL is a few words for inlay hints;
-MESSAGE is the full sentence."
+  "Returns (:marks ((start end status message label) ...) :problems (string ...)).
+A mark is for a top-level definition in TEXT whose state in the image could be
+determined.  LABEL is a few words for inlay hints; MESSAGE is the full sentence.
+:PROBLEMS are errors of our own, each with the forms that have no mark for it."
   (sb-thread:with-recursive-lock (*lock*)
     (let* ((map (make-hash-table :test 'eq))
            (*holes* (make-hash-table)) (*hole-counter* 0) (*read-evals* '()) (*text* text)
            (initial (guess-package package-name))
+           ;; No such file: the buffer was never saved, or the Lisp is elsewhere.
            (file-date (and file (ignore-errors (file-write-date file))))
            (disk nil) (disk-read nil) (scratch-all '())
            (loaded-date-known nil) (loaded-date-value nil)
-           (out '()))
+           (*change-cache* (make-hash-table :test 'equal))
+           (out '()) (problems '()))
       (unwind-protect
            (multiple-value-bind (tls read-diags scratch) (read-toplevel-forms text initial map)
              (declare (ignore read-diags))
@@ -1300,13 +1426,16 @@ MESSAGE is the full sentence."
              (labels ((disk-forms ()
                         (unless disk-read
                           (setf disk-read t)
-                          (let ((dtext (ignore-errors (read-file-text file))))
-                            (when dtext
-                              (multiple-value-bind (forms sc texts) (read-forms-by-key dtext initial)
+                          (handler-case
+                              (multiple-value-bind (forms sc texts)
+                                  (read-forms-by-key (read-source-file file) initial)
                                 (setf disk forms scratch-all (append sc scratch-all))
                                 (setf (gethash (namestring file) *loaded-snapshots*) (cons file-date forms)
-                                      (gethash (namestring file) *loaded-snapshot-texts*) (cons file-date texts))))))
-                        disk)
+                                      (gethash (namestring file) *loaded-snapshot-texts*) (cons file-date texts)))
+                            (error (c) (setf disk c))))
+                        ;; For each form that asks: without the file, nothing can
+                        ;; be said about any of them.
+                        (if (typep disk 'condition) (error disk) disk))
                       (snapshot-forms (date)
                         (let ((e (gethash (namestring file) *loaded-snapshots*)))
                           (and e (eql (car e) date) (cdr e))))
@@ -1320,6 +1449,7 @@ MESSAGE is the full sentence."
                           (dolist (tl tls best)
                             (multiple-value-bind (kind name) (definition-key (tl-form tl))
                               (when (member kind '(:function :macro :generic-function))
+                                ;; An error is noted with that form itself.
                                 (let ((src (ignore-errors (definition-source kind name))))
                                   (when (and src (sb-introspect:definition-source-pathname src)
                                              ;; C-c C-c'd definitions carry the compile time, not the file's
@@ -1329,18 +1459,23 @@ MESSAGE is the full sentence."
                                       (when (and d (or (null best) (> d best))) (setf best d))))))))))
                       (emit (tl status label fmt &rest args)
                         (push (list (tl-start tl) (tl-end tl) status (apply #'format nil fmt args) label)
-                              out)))
-               (dolist (tl tls)
-                 (let ((*package* (tl-scratch tl)) (form (tl-form tl)))
-                   (multiple-value-bind (kind name) (definition-key form)
-                     (when kind
+                              out))
+                      (emit-loaded (tl kind name how)
+                        (multiple-value-bind (used changed) (stale-because kind name (tl-form tl))
+                          (let ((*print-case* :downcase))
+                            (if used
+                                (emit tl :stale (format nil "stale · ~A changed" changed)
+                                      "~A, but ~A changed since~@[ (~A uses it)~]: compile this again to use the new one"
+                                      how changed (and (not (equal used changed)) used))
+                                (emit tl :synced "synced" "~A" how)))))
+                      (mark (tl kind name form)
                        (let* ((pname (let ((*print-case* :downcase)) (prin1-to-string name)))
                               (shape (and (present-in-image kind name form) (shape-mismatch kind name form))))
                          (cond
                            ((not (present-in-image kind name form))
                             (emit tl :missing "not loaded" "Not loaded: ~A isn't defined in your Lisp yet" pname))
                            ((member kind '(:package :method))
-                            (emit tl :synced "synced" "Loaded"))
+                            (emit-loaded tl kind name "Loaded"))
                            (t
                             (let* ((src (definition-source kind name))
                                    (plist (and src (sb-introspect:definition-source-plist src)))
@@ -1362,25 +1497,40 @@ MESSAGE is the full sentence."
                                               (let ((*readtable* (make-source-readtable (make-hash-table :test 'eq)))
                                                     (*read-eval* nil))
                                                 (read-from-string compiled-string)))))
-                                   (if (and then (same-form-p then form))
-                                       (emit tl :synced "synced" "Compiled from this text")
+                                   (if (if then (same-form-p then form)
+                                           ;; It can't be read any more.
+                                           (string= (string-trim '(#\Space #\Newline #\Tab) compiled-string)
+                                                    (subseq text (tl-start tl) (min (length text) (tl-end tl)))))
+                                       (emit-loaded tl kind name "Compiled from this text")
                                        (emit tl :edited (short-label "edited" shape) "Edited since you compiled it~@[; ~A~]" shape))))
                                 ((and src-date file-date (> file-date src-date) (snapshot-forms src-date))
                                  ;; Saved since loading, but we saw the loaded version earlier.
                                  (let ((then (cdr (assoc (cons kind (prin1-to-string name)) (snapshot-forms src-date) :test #'equal))))
                                    (cond ((null then) (emit tl :edited "new since load" "Not in the loaded version of this file"))
-                                         ((same-form-p then form) (emit tl :synced "synced" "Loaded from this text"))
+                                         ((same-form-p then form) (emit-loaded tl kind name "Loaded from this text"))
                                          (t (emit tl :edited (short-label "edited" shape) "Edited since the file was loaded~@[; ~A~]" shape)))))
                                 ((and src-date file-date (> file-date src-date))
                                  (emit tl :file-saved (short-label "file newer" shape) "The file was saved after this was loaded~@[; ~A~]" shape))
                                 ((and src-date file-date (= file-date src-date))
                                  (let ((then (cdr (assoc (cons kind (prin1-to-string name)) (disk-forms) :test #'equal))))
                                    (cond ((null then) (emit tl :edited "new since load" "Not in the loaded version of this file"))
-                                         ((same-form-p then form) (emit tl :synced "synced" "Loaded from this text"))
+                                         ((same-form-p then form) (emit-loaded tl kind name "Loaded from this text"))
                                          (t (emit tl :edited (short-label "edited" shape) "Edited since the file was loaded~@[; ~A~]" shape)))))
-                                (shape (emit tl :edited (short-label "out of sync" shape) "Out of sync: ~A" shape)))))))))))))
+                                (shape (emit tl :edited (short-label "out of sync" shape) "Out of sync: ~A" shape)))))))))
+               (dolist (tl tls)
+                 (let ((*package* (tl-scratch tl)) (form (tl-form tl)))
+                   (multiple-value-bind (kind name) (definition-key form)
+                     (when (and kind (definition-name-p kind name))
+                       (handler-case (mark tl kind name form)
+                         ;; Ours, not the user's: no mark is better than a wrong
+                         ;; one, but say so.
+                         (error (c)
+                           (push (list (tl-start tl) (tl-end tl) (prin1-to-string name) c) problems))))))))
+             ;; While the scratch packages are there to print symbols with.
+             (setf problems (problem-messages (nreverse problems) '())))
         (dolist (e scratch-all) (ignore-errors (delete-package (cdr e)))))
-      (nreverse out))))
+      (append (list :marks (nreverse out))
+              (and problems (list :problems problems))))))
 
 
 ;;;; ------------------------------------------------------------------
@@ -1398,7 +1548,7 @@ LOADED-DATE is the file date recorded when it was loaded; SNAP-NAME the
            (list :text from-snap :origin (format nil "~A as loaded" (file-namestring path))))
           ((and disk-date (or (null loaded-date) (<= disk-date loaded-date)))
            ;; The file on disk is the one that was loaded.
-           (let ((dtext (ignore-errors (read-file-text path))))
+           (let ((dtext (and disk-date (read-source-file path))))
              (if (null dtext)
                  (list :none (format nil "Can't read ~A" (namestring path)))
                  (multiple-value-bind (forms sc texts) (read-forms-by-key dtext package)
@@ -1430,12 +1580,12 @@ LOADED-DATE is the file date recorded when it was loaded; SNAP-NAME the
                    (let ((*package* (tl-scratch tl)) (form (tl-form tl)))
                      (multiple-value-bind (kind name) (definition-key form)
                        (cond
-                         ((null kind) (list :none "Not a definition"))
+                         ((not (and kind (definition-name-p kind name))) (list :none "Not a definition"))
                          ((not (present-in-image kind name form))
                           (list :none "Not loaded, so there is nothing to compare with"))
                          (t
                           (let* ((key (cons kind (prin1-to-string name)))
-                                 (src (ignore-errors (definition-source kind name)))
+                                 (src (definition-source kind name))
                                  (plist (and src (sb-introspect:definition-source-plist src)))
                                  (path (and src (sb-introspect:definition-source-pathname src))))
                             (cond

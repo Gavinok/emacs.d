@@ -17,6 +17,8 @@
 ;;
 ;; Labels: edited, new since load, not loaded, from REPL, from other.lisp,
 ;; file newer; "· args" / "· slots" when the lambda list or slots changed.
+;; "stale · foo changed": the text is loaded, but it was compiled with an older
+;; version of foo, a macro, an inline function or a function some macro calls.
 ;; `above' puts the label on a line above instead; `left-fringe' and
 ;; `right-fringe' show green/amber bars on every definition.
 ;;
@@ -29,7 +31,8 @@
 ;;   (keymap-set sly-editing-mode-map "C-c C-]" #'sly-sync-marks-next)
 ;; M-RET (or a click on the label, right-click, or Embark on the definition's
 ;; header) offers actions: compile, diff with the loaded version, break on or
-;; step the next call, trace, who calls, describe, undefine, hide the mark.
+;; step the next call, handle the conditions it can signal, trace, who calls,
+;; describe, undefine, hide the mark.
 ;; `sly-sync-marks-describe' (say why) and `sly-sync-marks-compile-stale'
 ;; (compile just the out-of-sync forms) have no keys either, to stay clear of
 ;; SLY's own; bind them yourself, e.g.
@@ -117,6 +120,8 @@ header when it already reaches that far)."
 (defvar-local sly-sync-marks--watchdog nil)
 (defvar-local sly-sync-marks--last-error nil
   "Why the last refresh failed, or nil.")
+(defvar-local sly-sync-marks--problems nil
+  "Errors inside the Lisp side during the last refresh, as a string, or nil.")
 (defvar sly-sync-marks--request 0)
 (defvar sly-sync-marks--timer nil)
 (defvar sly-sync-marks-last-ms nil "Round trip of the last refresh, in ms.")
@@ -132,7 +137,7 @@ header when it already reaches that far)."
   "A label for STATUS when the Lisp side sent none (an older slynk-flymake)."
   (pcase status
     (:synced "synced") (:edited "edited") (:missing "not loaded")
-    (:elsewhere "loaded elsewhere") (:file-saved "file newer")
+    (:elsewhere "loaded elsewhere") (:file-saved "file newer") (:stale "stale")
     (_ (format "%s" status))))
 
 (defconst sly-sync-marks--lambda-list-definers
@@ -269,7 +274,7 @@ AFTER is non-nil when called after the change."
     (cond ((save-restriction (widen) (sly-sync-marks--gone-p ov))
            (sly-sync-marks--delete ov)
            (force-mode-line-update))
-          ((eq (overlay-get ov 'sly-sync-status) :synced)
+          ((memq (overlay-get ov 'sly-sync-status) '(:synced :stale))
            (sly-sync-marks--set ov :edited "Edited since the last check" "edited")
            (force-mode-line-update)))))
 
@@ -320,6 +325,16 @@ Found by property, not from `sly-sync-marks--overlays': a major mode change
   (setq sly-sync-marks--last-error message)
   (force-mode-line-update))
 
+(defun sly-sync-marks--note-problems (problems)
+  "Say that the Lisp side got PROBLEMS, a list of strings, of its own.
+The forms they name have no mark, which must not look like being in sync."
+  (let ((text (and problems (string-join problems "\n"))))
+    (when (and text (not (equal text sly-sync-marks--problems)))
+      ;; Once, not on every idle refresh.
+      (message "sly-sync-marks had a problem, so some marks are missing: %s" text))
+    (setq sly-sync-marks--problems text)
+    (force-mode-line-update)))
+
 ;;;###autoload
 (defun sly-sync-marks-refresh (&optional buffer)
   "Ask the connected Lisp which definitions in BUFFER it is running."
@@ -350,8 +365,10 @@ Found by property, not from `sly-sync-marks--overlays': a major mode change
                             (sly-sync-marks--fail (cadr result)))
                            ;; Text changed while we asked: the idle timer will ask again.
                            ((= tick (buffer-chars-modified-tick))
+                            (unless (plist-member result :marks) (error "No :marks"))
                             (setq sly-sync-marks--last-error nil)
-                            (sly-sync-marks--draw result)))
+                            (sly-sync-marks--draw (plist-get result :marks))
+                            (sly-sync-marks--note-problems (plist-get result :problems))))
                    (error (sly-sync-marks--fail
                            (format "Bad reply from the Lisp (%s)" (error-message-string err))))))))))))))
 
@@ -457,6 +474,8 @@ that definition.  Structs whose slots changed are skipped with a message."
     ("Go to loaded definition"   sly-sync-marks-action-jump           sly-sync-marks--elsewhere-p)
     ("Toggle break on next call" sly-sync-marks-action-break          sly-sync-marks--loaded-function-p)
     ("Step next call"            sly-sync-marks-action-step           sly-sync-marks--function-p)
+    ("Handle conditions"         sly-sync-marks-action-handler-case   sly-sync-marks--signals-p)
+    ("Recover with a restart"    sly-sync-marks-action-restart        sly-sync-marks--restarts-p)
     ("Trace (dialog)"            sly-sync-marks-action-trace          sly-sync-marks--callable-p)
     ("Who calls"                 sly-sync-marks-action-who-calls      sly-sync-marks--callable-p)
     ("Describe"                  sly-sync-marks-action-describe       sly-sync-marks--loaded-p)
@@ -513,6 +532,20 @@ That is the symbol, or the first one of a list name like DEFSTRUCT's
   (and (member (sly-sync-marks--ov-op ov)
                '("defun" "defgeneric" "defmacro" "defvar" "defparameter"))
        (sly-sync-marks--loaded-p ov)))
+
+(defun sly-sync-marks--signals (ov)
+  "What sly-flymake knows to come out of the code in OV, a function: its sites.
+Nil without sly-flymake-signals, or when they are from before an edit."
+  (and (fboundp 'sly-flymake-wrap-handler-case)
+       (member (sly-sync-marks--ov-op ov) '("defun" "defmethod"))
+       (eql sly-flymake--signals-tick (buffer-chars-modified-tick))
+       (cl-remove-if-not (lambda (s) (and (<= (overlay-start ov) (plist-get s :start))
+                                          (<= (plist-get s :end) (overlay-end ov))))
+                         sly-flymake--signal-sites)))
+(defun sly-sync-marks--signals-p (ov) (and (sly-sync-marks--signals ov) t))
+(defun sly-sync-marks--restarts-p (ov)
+  (cl-some (lambda (s) (cl-some (lambda (c) (plist-get c :restarts)) (plist-get s :conditions)))
+           (sly-sync-marks--signals ov)))
 
 ;;;;; Hidden marks
 
@@ -625,6 +658,38 @@ In the debugger, s, x and o step in, over and out."
       (add-hook 'sly-compilation-finished-hook after)
       (let ((sly-compilation-policy (sly-compute-policy '(4))))
         (sly-sync-marks--compile-region (overlay-start ov) (overlay-end ov))))))
+
+(declare-function sly-flymake-wrap-handler-case "sly-flymake-signals")
+(declare-function sly-flymake-wrap-restart "sly-flymake-signals")
+(declare-function sly-flymake-signals--wrap-site "sly-flymake-signals")
+(declare-function sly-flymake-signals--restarts "sly-flymake-signals")
+
+(defun sly-sync-marks--wrap (ov command usable-p)
+  "Call COMMAND, which wraps the form at point, for the definition OV.
+That is the region or the form at point if USABLE-P is true of what is known to
+come out of it (see `sly-flymake-signals--site'), else the definition's body."
+  (setq ov (sly-sync-marks--ov-or-point ov))
+  (unless (and (<= (overlay-start ov) (point) (overlay-end ov))
+               (or (use-region-p)
+                   (let ((site (ignore-errors (sly-flymake-signals--wrap-site (point) (point)))))
+                     (and site (funcall usable-p site)))))
+    (deactivate-mark)
+    (goto-char (overlay-start ov)))
+  (call-interactively command))
+
+(defun sly-sync-marks-action-handler-case (&optional ov)
+  "Wrap the form at point, or the definition's body, in a HANDLER-CASE.
+See `sly-flymake-wrap-handler-case'.  OV is the form's overlay, by default
+the one at point."
+  (interactive)
+  (sly-sync-marks--wrap ov #'sly-flymake-wrap-handler-case #'identity))
+
+(defun sly-sync-marks-action-restart (&optional ov)
+  "Have the form at point, or the definition's body, recover with a restart.
+See `sly-flymake-wrap-restart'.  OV is the form's overlay, by default the one
+at point."
+  (interactive)
+  (sly-sync-marks--wrap ov #'sly-flymake-wrap-restart #'sly-flymake-signals--restarts))
 
 (defun sly-sync-marks--set-break (name how)
   "Break in the debugger each time NAME is called, using SBCL's trace.
@@ -787,6 +852,8 @@ The header is the operator, name and lambda list."
     (define-key m "." #'sly-sync-marks-action-jump)
     (define-key m "b" #'sly-sync-marks-action-break)
     (define-key m "s" #'sly-sync-marks-action-step)
+    (define-key m "H" #'sly-sync-marks-action-handler-case)
+    (define-key m "R" #'sly-sync-marks-action-restart)
     (define-key m "t" #'sly-sync-marks-action-trace)
     (define-key m "r" #'sly-sync-marks-action-who-calls)
     (define-key m "h" #'sly-sync-marks-action-describe)
@@ -840,7 +907,10 @@ The header is the operator, name and lambda list."
   (interactive)
   (let ((ov (or (sly-sync-marks--at (point))
                 (save-excursion (beginning-of-defun) (sly-sync-marks--at (point))))))
-    (message "%s" (if ov (overlay-get ov 'help-echo) "No mark here"))))
+    (message "%s" (cond (ov (overlay-get ov 'help-echo))
+                        (sly-sync-marks--problems
+                         (concat "No mark here; the last refresh had a problem: " sly-sync-marks--problems))
+                        (t "No mark here")))))
 
 (defun sly-sync-marks-next ()
   "Jump to the next form that differs from what the Lisp is running."
@@ -859,6 +929,10 @@ The header is the operator, name and lambda list."
     (cond (sly-sync-marks--last-error
            (propertize " Sync[!]" 'face 'error
                        'help-echo (concat "Last refresh failed: " sly-sync-marks--last-error)))
+          (sly-sync-marks--problems
+           (propertize (if (> n 0) (format " Sync:%d[?]" n) " Sync[?]") 'face 'warning
+                       'help-echo (concat "Some marks are missing, after a problem in sly-sync-marks itself:\n"
+                                          sly-sync-marks--problems)))
           ((> n 0) (format " Sync:%d" n))
           (t " Sync"))))
 

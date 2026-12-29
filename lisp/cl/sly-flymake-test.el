@@ -1295,9 +1295,157 @@ with it; in-body hints stay inline."
     (let* ((text "(defun slyfly-never-defined-xyz (x) x)")
            (r (sly-flymake-test--run-in-sbcl
                (sly-flymake--remote-call "SYNC-STATUS" text "CL-USER" :file nil :buffer "x")))
-           (e (car r)))
+           (e (car (plist-get r :marks))))
+      (should-not (plist-get r :problems))
       (should (= (length e) 5))
       (should (equal (nth 4 e) "not loaded")))))
+
+(defun sly-flymake-test--sync-status (users macros &rest steps)
+  "Load the text MACROS, then USERS, each from a file, and check USERS.
+Then check it again after each of STEPS: Lisp source to evaluate, or :macros or
+:users to compile that file again.  The value has, for each check, an alist
+NAME -> label of the definitions that aren't in sync; what the first has is what
+is wrong with it from the start."
+  (let* ((dir (make-temp-file "slyfly-stale" t))
+         (macros-file (expand-file-name "macros.lisp" dir))
+         (users-file (expand-file-name "users.lisp" dir))
+         (check (sly-flymake--remote-call "SYNC-STATUS" users "CL-USER" :file users-file :buffer "users.lisp"))
+         (load-form (lambda (file)
+                      `(cl:handler-bind ((cl:warning (cl:function cl:muffle-warning)))
+                         (cl:let ((cl:*standard-output* (cl:make-broadcast-stream))
+                                  (cl:*error-output* (cl:make-broadcast-stream)))
+                           (cl:load (cl:compile-file ,file)))))))
+    (unwind-protect
+        (progn
+          (with-temp-file macros-file (insert macros))
+          (with-temp-file users-file (insert users))
+          (mapcar
+           (lambda (result)
+             (should (plist-member result :marks))
+             (should-not (plist-get result :problems))
+             (cl-loop for (start end status _ label) in (plist-get result :marks)
+                      unless (eq status :synced)
+                      collect (cons (nth 1 (split-string (substring users start end) "[ ()]+" t)) label)))
+           (sly-flymake-test--run-in-sbcl
+            `(cl:progn
+              ,(funcall load-form macros-file) ,(funcall load-form users-file)
+              (cl:list ,check
+                       ,@(mapcar (lambda (step)
+                                   `(cl:progn
+                                     ,(pcase step
+                                        (:macros (funcall load-form macros-file))
+                                        (:users (funcall load-form users-file))
+                                        (_ `(cl:handler-bind ((cl:warning (cl:function cl:muffle-warning)))
+                                              (cl:eval (cl:read-from-string ,step)))))
+                                     ,check))
+                                 steps))))))
+      (delete-directory dir t))))
+
+(defconst sly-flymake-test--stale-macros "\
+(eval-when (:compile-toplevel :load-toplevel :execute) (defun helper (x) (list '+ x 1)))
+(defmacro mac (x) (helper x))
+(declaim (inline inl inl2))
+(defun inl (x) (* x 2))
+(defun inl2 (x) (list (mac x)))
+")
+
+(defconst sly-flymake-test--stale-users "\
+(defun u-mac (y) (mac y))
+(defun u-inl (y) (inl y))
+(defun u-inl2 (y) (inl2 y))
+(defun u-lambda (l) (mapcar (lambda (z) (mac z)) l))
+(defgeneric gf (y))
+(defmethod gf ((y integer)) (mac y))
+(defmacro mac2 (x) `(mac ,x))
+(defun u-mac2 (y) (mac2 y))
+(defun calls-u-mac (y) (u-mac y))
+(defun unrelated (y) (list y))
+")
+
+(ert-deftest sly-flymake-test-sync-sbcl-stale ()
+  "Code compiled with an older macro or inline function is stale, until it is
+compiled again; code that only calls such code isn't."
+  (sly-flymake-test--with-sbcl
+    (cl-flet ((all (label) (mapcar (lambda (name) (cons name label))
+                                   '("u-mac" "u-inl2" "u-lambda" "gf" "u-mac2"))))
+      (should (equal (list nil
+                           ;; Compiled again, but not changed.
+                           nil
+                           (all "stale · mac changed") nil
+                           '(("u-inl" . "stale · inl changed")) nil
+                           ;; Only called by the macro.
+                           (all "stale · helper changed") nil)
+                     (sly-flymake-test--sync-status
+                      sly-flymake-test--stale-users sly-flymake-test--stale-macros
+                      :macros
+                      "(defmacro mac (x) (list 'list (helper x)))" :users
+                      "(defun inl (x) (* x 3))" :users
+                      "(defun helper (x) (list '- x 1))" :users))))))
+
+(ert-deftest sly-flymake-test-sync-sbcl-stale-evaluated-again ()
+  "Evaluating the same definition again changes nothing, nor does a helper that
+is defined after the code that uses its macro."
+  (sly-flymake-test--with-sbcl
+    (should (equal '(nil nil nil)
+                   (sly-flymake-test--sync-status
+                    (concat "(defun u (y) (when (eql y 0) (mac y)))\n(defun complain (x) x)\n")
+                    "(defmacro mac (x) (if (eql x 'never) (complain x) `(list ,x 1.5 \"s\")))\n"
+                    "(defmacro mac (x) (if (eql x 'never) (complain x) `(list ,x 1.5 \"s\")))"
+                    :macros)))))
+
+(ert-deftest sly-flymake-test-sync-sbcl-problems ()
+  "An error of our own for a form gives no mark and is reported; the others keep
+theirs.  A definition that is only half typed isn't an error of ours."
+  (sly-flymake-test--with-sbcl
+    (let* ((text "(defun never-1 (x) x)\n(defun broken (x) x)\n(defun never-2 (x) x)")
+           (check (lambda (text) (sly-flymake--remote-call "SYNC-STATUS" text "CL-USER" :file nil :buffer "x")))
+           (half '("(defun" "(defun)" "(defun 3 ())" "(defun (setf) (x))" "(defun car (a . b) 1)"
+                   "(defclass stream () (a . b))" "(defclass stream 3)" "(defmethod print-object)"
+                   "(defmethod print-object (x) 1)" "(defmethod print-object . 3)"
+                   "(defmethod print-object ((x (eql 3)) s) 1)" "(defstruct)" "(defstruct (3 4) 5)"
+                   "(defstruct foo 3 . 4)" "(defpackage 4)" "(in-package 4)" "(defvar (a b))"
+                   "(deftype \"x\" ())" "(defgeneric print-object)" "(defun #:foo ())" "(defstruct #:q a)"
+                   "(defmacro when (x &body))" "(define-condition error (a) 3)" "(defconstant)"))
+           (r (sly-flymake-test--run-in-sbcl
+               `(cl:list
+                 (cl:list ,@(mapcar check half))
+                 (cl:let* ((name (cl:find-symbol "PRESENT-IN-IMAGE" "SLYNK-FLYMAKE")) (old (cl:fdefinition name)))
+                   (cl:handler-bind ((cl:warning (cl:function cl:muffle-warning)))
+                     (cl:setf (cl:fdefinition name)
+                              (cl:lambda (kind name form)
+                                (cl:if (cl:string= name "BROKEN") (cl:error "no such internal")
+                                       (cl:funcall old kind name form)))))
+                   ,(funcall check text))))))
+      (cl-loop for text in half for reply in (car r)
+               unless (and (plist-member reply :marks) (null (plist-get reply :problems)))
+               do (ert-fail (list text reply)))
+      (should (equal '(0 43) (mapcar #'car (plist-get (cadr r) :marks))))
+      (should (= 1 (length (plist-get (cadr r) :problems))))
+      (should (string-match-p "no such internal (in broken)" (downcase (car (plist-get (cadr r) :problems))))))))
+
+(ert-deftest sly-flymake-test-sync-marks-problems-shown ()
+  "The marks there are get drawn, and the mode line says some are missing."
+  (sly-flymake-test--with-fake-lisp
+    (sly-flymake-test--in-lisp-buffer "(defun f ())\n(defun g ())"
+      (setq-local sly-sync-marks-mode t)
+      (let ((said 0))
+        (cl-letf (((symbol-function 'message) (lambda (&rest _) (cl-incf said))))
+          (dotimes (_ 2)
+            (sly-sync-marks-refresh)
+            (sly-flymake-test--answer
+             '(:ok (:marks ((0 12 :stale "why" "stale · m changed")) :problems ("boom (in g)")))))
+          (should (= said 1))
+          (should (= 1 (length sly-sync-marks--overlays)))
+          (should (string-match-p "Sync:1\\[\\?\\]" (sly-sync-marks--lighter)))
+          (should (string-match-p "boom" (get-text-property 1 'help-echo (sly-sync-marks--lighter))))
+          ;; All well again.
+          (sly-sync-marks-refresh)
+          (sly-flymake-test--answer '(:ok (:marks nil)))
+          (should-not sly-sync-marks--problems)
+          ;; Not what we asked for: a failure, not "nothing to mark".
+          (sly-sync-marks-refresh)
+          (sly-flymake-test--answer '(:ok ((0 12 :synced "m" "synced"))))
+          (should (string-match-p "Bad reply" sly-sync-marks--last-error)))))))
 
 ;;;; Actions on a definition (sly-sync-marks-act and friends)
 
@@ -1395,6 +1543,17 @@ Hidden marks are reset."
         (should (member "Who calls" l))
         (should (member "Trace (dialog)" l))
         (should-not (member "Step next call" l))))))
+
+(ert-deftest sly-flymake-test-sync-act-stale ()
+  "A stale form can be compiled; its text is what is loaded, so no diff.
+An edit makes it an edited one."
+  (sly-flymake-test--with-marks "(defun f (x) x)" '((0 15 :stale "m" "stale · mac changed"))
+    (let* ((ov (car sly-sync-marks--overlays)) (labels (sly-flymake-test--labels ov)))
+      (should (member "Compile" labels))
+      (should (member "Disassemble" labels))
+      (should-not (member "Diff with loaded version" labels))
+      (goto-char 14) (insert "y")
+      (should (eq :edited (overlay-get ov 'sly-sync-status))))))
 
 (ert-deftest sly-flymake-test-sync-act-hide ()
   (sly-flymake-test--with-marks "(defun f (x) x)" '((0 15 :edited "m" "edited"))

@@ -388,6 +388,47 @@ table, stands in for the user."
                  (sly-flymake-signals-test--of
                   "f" "(defun f (x) (multiple-value-bind (a) (list x) (b a)))"))))
 
+(ert-deftest sly-flymake-signals-test-sync-actions ()
+  "The sync marks' menu wraps the form at point, else the whole body."
+  (require 'sly-sync-marks)
+  (dolist (case '(("(read s)" "(length p)\n  (handler-case\n      (read s)")
+                  ;; Nothing comes out of this one.
+                  ("(length p)" "(handler-case\n      (progn\n        (length p)")
+                  ("(defun f" "(handler-case\n      (progn\n        (length p)")))
+    (sly-flymake-signals-test--checked "(defun f (p s)\n  (length p)\n  (read s))\n(defun g (x) x)"
+      (cl-letf (((symbol-function 'sly-sync-marks-refresh) #'ignore))
+        (setq-local sly-sync-marks-mode t))
+      (sly-sync-marks--draw `((0 ,(string-search "\n(defun g" (buffer-string)) :synced "m" "synced")
+                              (,(1+ (string-search "\n(defun g" (buffer-string))) ,(buffer-size) :synced "m" "synced")))
+      (pcase-let* ((`(,f ,g) (sort (copy-sequence sly-sync-marks--overlays)
+                                   (lambda (a b) (< (overlay-start a) (overlay-start b)))))
+                   (labels (lambda (ov) (mapcar #'car (sly-sync-marks--actions-for ov)))))
+        (should (member "Handle conditions" (funcall labels f)))
+        (should-not (member "Recover with a restart" (funcall labels f)))
+        (should-not (member "Handle conditions" (funcall labels g)))
+        (goto-char (1+ (string-search (car case) (buffer-string))))
+        (sly-flymake-signals-test--answering #'sly-flymake-signals-test--all
+          (sly-sync-marks-action-handler-case f))
+        (should (string-search (cadr case) (buffer-string)))
+        ;; Edited: what is known may no longer fit.
+        (should-not (sly-sync-marks--signals-p f))))))
+
+(ert-deftest sly-flymake-signals-test-sync-restart ()
+  (require 'sly-sync-marks)
+  (sly-flymake-signals-test--checked
+      "(defun a (x) (restart-case (error x) (skip () 1)))\n(defun b (x) (list x) (a x))"
+    (setq-local sly-sync-marks-mode t)
+    (sly-sync-marks--draw `((51 ,(buffer-size) :synced "m" "synced")))
+    (let ((ov (car sly-sync-marks--overlays)))
+      (should (sly-sync-marks--restarts-p ov))
+      ;; As from a click on the label: point is in another definition.
+      (goto-char 3)
+      (sly-flymake-signals-test--answering #'sly-flymake-signals-test--all
+        (sly-sync-marks-action-restart ov))
+      (should (string-search "(defun a (x) (restart-case (error x) (skip () 1)))\n(defun b (x) (handler-bind"
+                             (buffer-string)))
+      (should (string-search "find-restart 'skip" (buffer-string))))))
+
 (defconst sly-flymake-signals-test--library "\
 (defpackage :tlib (:use :cl) (:export #:http-failed #:fetch #:safe))
 (in-package :tlib)

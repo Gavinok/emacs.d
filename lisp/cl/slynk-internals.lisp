@@ -34,7 +34,8 @@
    #:comma-p #:comma-kind #:comma-expr #:feature-expression-true-p
    #:add-macros #:expand-all-macros
    #:local-variable-types #:compiler-error #:compiler-position
-   #:message-without-references #:call-keeping-assumed-types #:wrap-function))
+   #:message-without-references #:call-keeping-assumed-types #:function-codes #:method-codes #:code-serial #:code-uses #:code-fingerprint
+   #:wrap-function))
 
 (in-package #:slynk-internals)
 
@@ -250,6 +251,127 @@ those of SYMBOLS back afterwards."
               do (if old
                      (setf (sb-int:info :function :assumed-type s) old)
                      (sb-int:clear-info :function :assumed-type s))))))
+
+;;; ------------------------------------------------------------------
+;;; Compiled code
+
+(defun function-codes (function)
+  "The code objects of FUNCTION: those of its methods for a generic function, and
+none for an interpreted function."
+  (typecase function
+    (generic-function (mapcan #'method-codes (sb-mop:generic-function-methods function)))
+    (compiled-function (list (sb-kernel:fun-code-header (sb-kernel:%fun-fun function))))))
+
+(defun method-codes (method)
+  "The code objects of METHOD."
+  (let ((function (sb-mop:method-function method)))
+    ;; What the DEFMETHOD's body was compiled to; FUNCTION only calls it.
+    (function-codes (or (and (typep function 'sb-pcl::%method-function)
+                             (sb-pcl::%method-function-fast-function function))
+                        function))))
+
+(defun code-serial (code)
+  "A number that is higher for code made later."
+  (sb-kernel:%code-serialno code))
+
+(defun code-uses (code)
+  "Returns (values macros functions): the names of the macros that were expanded
+in CODE, and of the functions it calls, inlined or not."
+  (let ((macros '()) (functions '()))
+    (dotimes (i (sb-kernel:code-n-entries code) (values macros functions))
+      (let ((xrefs (sb-kernel:%simple-fun-xrefs (sb-kernel:%code-entry-point code i))))
+        (when xrefs
+          (sb-c:map-packed-xref-data
+           (lambda (kind name form-number)
+             (declare (ignore form-number))
+             (case kind
+               (:macroexpands (pushnew name macros :test #'equal))
+               (:calls (pushnew name functions :test #'equal))))
+           xrefs))))))
+
+(defun code-fingerprint (code)
+  "A number that is the same for CODE compiled again from the same source.
+It covers the constants and the instructions.  These as the disassembler prints
+them, with the names of the functions they call, but without the addresses, which
+are different each time.
+Not always the same for code that uses special variables: once such a variable
+has been bound, SBCL compiles a faster way to get at it."
+  (let ((hash 1) (budget 5000))
+    (labels ((mix (n)
+               (setf hash (ldb (byte 62 0) (* 1099511628211 (logxor hash n)))))
+             (mix-constant (x)
+               (when (plusp (decf budget)) ; it may be circular
+                 (typecase x
+                   (null (mix 1))
+                   ;; Another gensym each time, with the counter in its name.
+                   (symbol (mix (if (symbol-package x)
+                                    (sxhash x)
+                                    (sxhash (string-right-trim "0123456789" (symbol-name x))))))
+                   ((or number character string pathname) (mix (sxhash x)))
+                   (cons (mix 2) (mix-constant (car x)) (mix-constant (cdr x)))
+                   (simple-vector (mix 3) (map nil #'mix-constant x))
+                   (sb-kernel:fdefn (mix 4) (mix-constant (sb-kernel:fdefn-name x)))
+                   (sb-impl::comma (mix (comma-kind x)) (mix-constant (comma-expr x)))
+                   (t (mix-constant (type-of x)))))))
+      (loop for i from sb-vm:code-constants-offset below (sb-kernel:code-header-words code)
+            do (mix-constant (sb-kernel:code-header-ref code i)))
+      (with-input-from-string
+          (in (with-output-to-string (out)
+                (with-standard-io-syntax
+                  (let ((*print-readably* nil) (*print-length* 20) (*print-level* 4)
+                        (*package* (find-package :keyword)))
+                    (sb-disassem:disassemble-code-component code :stream out)))))
+        (loop for line = (read-line in nil) while line
+              do (let ((text (instruction-text line)))
+                   (unless (string= text "") (mix (sxhash text))))))
+      hash)))
+
+(defun instruction-text (line)
+  "LINE of a disassembly without what depends on where the code is: the address
+and bytes at its start, and in the rest numbers after RIP, #x, @, { and #:NAME.
+\"\" if there is nothing else."
+  (let ((out '()) (i 0))
+    ;; "E10: L0:   FF151AA3F2FE     CALL [RIP-17652966]     ; NAME"
+    (flet ((token ()
+             (let* ((start (or (position #\Space line :start i :test-not #'char=) (length line)))
+                    (end (or (position #\Space line :start start) (length line))))
+               (values (subseq line start end) end))))
+      (loop (multiple-value-bind (token end) (token)
+              (let ((labelp (and (plusp (length token)) (char= (char token 0) #\L))))
+                (when labelp (push token out))
+                (cond ((or labelp (string= token ";") (find #\: token)) (setf i end))
+                      (t (when (and (plusp (length token)) (every (lambda (c) (digit-char-p c 16)) token))
+                           (setf i end))
+                         (return)))))))
+    (loop while (< i (length line))
+          do (let ((after (find-if (lambda (mark) (let ((e (+ i (length mark))))
+                                                    (and (<= e (length line)) (string= mark line :start2 i :end2 e))))
+                                   '("[RIP" "#x" "@ " "{" "#:"))))
+               (cond (after
+                      (push after out) (incf i (length after))
+                      (when (string= after "#:") ; its name is the same but for the counter
+                        (loop while (and (< i (length line)) (not (digit-char-p (char line i)))
+                                         (char/= (char line i) #\Space))
+                              do (push (string (char line i)) out) (incf i)))
+                      (loop while (and (< i (length line)) (or (digit-char-p (char line i) 16) (find (char line i) "+-")))
+                            do (incf i)))
+                     ;; The comments are lined up, after more or fewer digits.
+                     ((and (char= (char line i) #\Space) (equal (first out) " ")) (incf i))
+                     (t (push (string (char line i)) out) (incf i)))))
+    (let* ((text (string-trim " " (apply #'concatenate 'string (nreverse out))))
+           (comment (search " ; " text :from-end t)))
+      ;; Code from a file and code from EVAL call the same function in different
+      ;; ways, one of them with the address from a table.
+      (cond ((or (search "; LISP-LINKAGE-TABLE" text)
+                 (eql 0 (search "NOP" text))) ; to align what follows
+             "")
+            ((and comment (or (eql 0 (search "CALL " text)) (eql 0 (search "JMP " text))))
+             (let ((name (subseq text (+ comment 3))))
+               (concatenate 'string (subseq text 0 (1+ (position #\Space text)))
+                            (if (eql 0 (search "SB-" name))
+                                (subseq name (1+ (or (position #\: name :from-end t) -1)))
+                                name))))
+            (t text)))))
 
 (defun wrap-function (name key function)
   "Have calls of NAME call FUNCTION instead, with the old definition and the
