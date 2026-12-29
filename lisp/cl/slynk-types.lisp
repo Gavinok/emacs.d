@@ -967,10 +967,12 @@ what it proved: after (unless x (return)), X is not NIL."
            ((and (special-operator-p op) (string= (symbol-name op) "WITH-SOURCE-FORM"))
             ;; SBCL-only special form: its first argument is source, not code
             (walk-body (cddr form) env))
-           ((and (special-operator-p op) (not (eq (symbol-package op) (find-package :cl))))
-            ;; other implementation-only special forms (TRULY-THE, ...)
+           ((and (special-operator-p op) (not (macro-function op))
+                 (not (eq (symbol-package op) (find-package :cl))))
+            ;; Other implementation-only special forms. Those that are macros too
+            ;; expand to standard code, below: TRULY-THE to THE.
             (not-followed "~a is an SBCL special form the checker doesn't know" op))
-           ((special-operator-p op)
+           ((and (special-operator-p op) (not (macro-function op)))
             (mapc (lambda (a) (walk a env)) (cdr form))
             (not-followed "the checker doesn't follow the value of ~a" op))
            ((macro-function op *macro-env*)

@@ -652,6 +652,27 @@ Positions point at the argument, and SBCL's own type warnings aren't repeated."
                               (print (list (differs '(defstruct (kid (:include base)) b))
                                            (differs '(defstruct (kid (:include base)) b c)))))"))))
 
+(ert-deftest sly-flymake-test-sbcl-type-loop-collect ()
+  "LOOP's COLLECT and APPEND expand to TRULY-THE, and that to THE."
+  (sly-flymake-test--with-sbcl
+    (let* ((text (concat "(defun f () (loop for i from 0 to 10 collect i))\n"
+                         "(defun g (l) (loop for x in l append x))\n"
+                         "(defun h () (+ 1 (loop for i from 0 to 10 collect i)))\n"))
+           (result (with-temp-buffer
+                     (setq sly-flymake-hints-function #'ignore)
+                     (sly-flymake-test--run-in-sbcl (sly-flymake--form text "CL-USER" nil))))
+           (hints (plist-get result :hints)))
+      (should-not (plist-get result :problems))
+      (should (equal '("list" "list")
+                     (cl-loop for h in hints
+                              when (and (eq (plist-get h :kind) :return)
+                                        (< (plist-get h :at) (string-search "(defun h" text)))
+                              collect (plist-get h :label))))
+      (should-not (cl-some (lambda (h) (string-search "truly-the" (or (plist-get h :reason) "")))
+                           hints))
+      ;; A list plus 1: from us or from SBCL, whose diagnostic replaces ours.
+      (should (plist-get result :diagnostics)))))
+
 (ert-deftest sly-flymake-test-sbcl-type-unknown-reasons ()
   "An unknown type comes with what to declare to make it known."
   (sly-flymake-test--with-sbcl
