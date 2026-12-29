@@ -1976,7 +1976,13 @@ project's own spago (the system one is too old)."
   (add-to-list 'load-path (locate-user-emacs-file "lisp/cl/sly-pictures"))
   (setq sly-contribs '(sly-fancy sly-flymake sly-sync-marks
                                  sly-affected-tests typed-completion
-                                 sly-pictures)))
+                                 sly-pictures))
+  (with-eval-after-load 'sly-flymake
+    ;; Warn about every value that may not fit, including one declared T.
+    (setq sly-flymake-type-strictness 'pedantic)
+    (require 'sly-flymake-hints)
+    (add-hook 'sly-flymake-mode-hook
+              (lambda () (sly-flymake-inlay-hints-mode (if sly-flymake-mode 1 -1))))))
 ;; (use-package inf-lisp
 ;;   :custom (inferior-lisp-program (concat "mise exec -- miser -l "  ros-config " -i")))
 

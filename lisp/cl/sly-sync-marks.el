@@ -242,18 +242,45 @@ the first line."
   (overlay-put ov 'help-echo message)
   (sly-sync-marks--render ov))
 
+(defun sly-sync-marks--gone-p (ov)
+  "Non-nil when the definition OV marked, or its whole header, was deleted."
+  (let ((hint (overlay-get ov 'sly-sync-hint)))
+    (or (save-excursion
+          (goto-char (overlay-start ov))
+          (skip-chars-forward " \t\n\r\f" (overlay-end ov))
+          (= (point) (overlay-end ov)))
+        ;; An inline label's overlay covers the header; an `above' one is
+        ;; always empty, so it says nothing.
+        (and hint (overlay-get hint 'after-string)
+             (= (overlay-start hint) (overlay-end hint))))))
+
+(defun sly-sync-marks--delete (ov)
+  "Delete mark OV and its label."
+  (let ((hint (overlay-get ov 'sly-sync-hint)))
+    (when hint (delete-overlay hint)))
+  (delete-overlay ov)
+  (setq sly-sync-marks--overlays (delq ov sly-sync-marks--overlays)))
+
 (defun sly-sync-marks--edited (ov after &rest _)
-  "Mark the synced form of overlay OV as edited when it changes, like CIDER.
+  "Update overlay OV when its form changes, without waiting for the Lisp.
+A deleted form loses its mark; a synced one becomes edited, like CIDER.
 AFTER is non-nil when called after the change."
-  (when (and after (eq (overlay-get ov 'sly-sync-status) :synced))
-    (sly-sync-marks--set ov :edited "Edited since the last check" "edited")
-    (force-mode-line-update)))
+  (when (and after (overlay-buffer ov))
+    (cond ((save-restriction (widen) (sly-sync-marks--gone-p ov))
+           (sly-sync-marks--delete ov)
+           (force-mode-line-update))
+          ((eq (overlay-get ov 'sly-sync-status) :synced)
+           (sly-sync-marks--set ov :edited "Edited since the last check" "edited")
+           (force-mode-line-update)))))
 
 (defun sly-sync-marks--clear ()
-  (dolist (ov sly-sync-marks--overlays)
-    (let ((hint (overlay-get ov 'sly-sync-hint)))
-      (when hint (delete-overlay hint)))
-    (delete-overlay ov))
+  "Delete every mark and label in the buffer.
+Found by property, not from `sly-sync-marks--overlays': a major mode change
+\(as in `revert-buffer') resets that list but keeps the overlays."
+  (save-restriction
+    (widen)
+    (remove-overlays (point-min) (point-max) 'sly-sync-marks t)
+    (remove-overlays (point-min) (point-max) 'sly-hint-kind 'sync))
   (setq sly-sync-marks--overlays nil))
 
 (defun sly-sync-marks--redraw-all ()
@@ -863,6 +890,7 @@ The header is the operator, name and lambda list."
   (if sly-sync-marks-mode
       (progn
         (add-hook 'after-save-hook #'sly-sync-marks-refresh nil t)
+        (add-hook 'change-major-mode-hook #'sly-sync-marks--clear nil t)
         (add-hook 'context-menu-functions #'sly-sync-marks-context-menu 20 t)
         (add-hook 'sly-compilation-finished-hook #'sly-sync-marks--refresh-all)
         (add-hook 'slime-compilation-finished-hook #'sly-sync-marks--refresh-all)
@@ -875,6 +903,7 @@ The header is the operator, name and lambda list."
                 (run-with-idle-timer sly-sync-marks-idle-delay t #'sly-sync-marks--idle)))
         (sly-sync-marks-refresh))
     (remove-hook 'after-save-hook #'sly-sync-marks-refresh t)
+    (remove-hook 'change-major-mode-hook #'sly-sync-marks--clear t)
     (remove-hook 'context-menu-functions #'sly-sync-marks-context-menu t)
     (sly-sync-marks--finish)
     (sly-sync-marks--clear)

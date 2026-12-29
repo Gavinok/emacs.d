@@ -23,7 +23,8 @@
 (require 'cl-lib)
 (let ((dir (file-name-directory (or load-file-name buffer-file-name))))
   (load (expand-file-name "sly-flymake" dir) nil t)
-  (load (expand-file-name "sly-sync-marks" dir) nil t))
+  (load (expand-file-name "sly-sync-marks" dir) nil t)
+  (load (expand-file-name "sly-flymake-hints" dir) nil t))
 
 ;;;; Fake connection
 
@@ -263,7 +264,8 @@
   (let ((sly-flymake-fasl-directory "/tmp/x/"))
    (cl-letf (((symbol-function 'sly-flymake--connection) (lambda () nil)))
     (dolist (form (list (sly-flymake--form "(foo)" "CL-USER" t)
-                        (sly-flymake--set-notes-form)))
+                        (sly-flymake--set-notes-form)
+                        (sly-cl-forms-wait-form "SLYNK-FLYMAKE")))
       (dolist (sym (flatten-tree form))
         (when (and (symbolp sym) sym)
           (should (or (keywordp sym) (eq sym 'quote)
@@ -388,6 +390,217 @@ WRAPPER, a format string with one ~A, wraps the printed form."
                  (cl:serious-condition (cl-user::e)
                    (cl:list :failed (cl:princ-to-string cl-user::e)))))))
       (should (string-match-p "stack" (downcase (plist-get r :failed)))))))
+
+;;; Type checker (slynk-types.lisp)
+
+(defun sly-flymake-test--type-diags (result)
+  (cl-remove-if-not (lambda (d) (memq (nth 2 d) '(:type-error :type-warning :type-note)))
+                    (plist-get result :diagnostics)))
+
+(ert-deftest sly-flymake-test-sbcl-type-checker ()
+  "What SBCL misses: a result type from another DEFUN, a may-fail call, REVEAL-TYPE.
+Positions point at the argument, and SBCL's own type warnings aren't repeated."
+  (sly-flymake-test--with-sbcl
+    (let* ((text (concat "(defun label (p) (format nil \"~a\" p))\n"
+                         "(defun use-label (p) (+ 1 (label p)))\n"
+                         "(defun maybe (x) (declare (type (or string fixnum) x)) (+ x 1))\n"
+                         "(defun shown (x) (reveal-type (length x)))\n"
+                         "(defun sbcl-sees-it () (+ 1 \"a\"))\n"))
+           (result (with-temp-buffer
+                     (sly-flymake-test--run-in-sbcl (sly-flymake--form text "CL-USER" nil))))
+           (types (sly-flymake-test--type-diags result)))
+      (should-not (plist-get result :failed))
+      (let ((d (cl-find :type-error types :key #'caddr)))
+        (should d)
+        (should (equal (substring text (nth 0 d) (nth 1 d)) "(label p)"))
+        (should (string-match-p "simple-string, which can never be number" (nth 3 d)))
+        (should (equal (nth 4 d) '(:source "slynk-types"))))
+      (let ((d (cl-find :type-warning types :key #'caddr)))
+        (should d)
+        (should (equal (substring text (nth 0 d) (nth 1 d)) "x"))
+        (should (string-match-p "may not be number" (nth 3 d))))
+      (should (cl-find-if (lambda (d) (and (eq (nth 2 d) :type-note)
+                                           (string-match-p "(length x) is (and fixnum unsigned-byte)" (nth 3 d))))
+                          types))
+      ;; (+ 1 "a"): SBCL's warning only.
+      (should (= 1 (cl-count-if (lambda (d) (string-match-p "\"a\"" (substring text (nth 0 d) (nth 1 d))))
+                                (plist-get result :diagnostics))))
+      (should (plist-get (plist-get result :stats) :type-ms)))))
+
+(ert-deftest sly-flymake-test-sbcl-type-checker-settings ()
+  "Strictness nil drops may-fail warnings; no types file, no type checking."
+  (sly-flymake-test--with-sbcl
+    (let* ((text "(defun maybe (x) (declare (type (or string fixnum) x)) (+ x 1))\n(defun lbl () (format nil \"x\"))\n(defun f () (+ 1 (lbl)))\n")
+           (certain (with-temp-buffer
+                      (let ((sly-flymake-type-strictness nil))
+                        (sly-flymake-test--run-in-sbcl
+                         `(cl:progn ,(sly-flymake--remote-call "CLEAR-CACHE")
+                                    ,(sly-flymake--set-notes-form)
+                                    ,(sly-flymake--form text "CL-USER" nil))))))
+           (off (with-temp-buffer
+                  (let ((sly-flymake-types-file nil))
+                    (sly-flymake-test--run-in-sbcl
+                     `(cl:progn ,(sly-flymake--set-notes-form)
+                                ,(sly-flymake--form text "CL-USER" nil)))))))
+      (should-not (cl-find :type-warning (sly-flymake-test--type-diags certain) :key #'caddr))
+      (should (cl-find :type-error (sly-flymake-test--type-diags certain) :key #'caddr))
+      (should-not (sly-flymake-test--type-diags off))
+      (should-not (plist-get (plist-get off :stats) :type-ms)))))
+
+(ert-deftest sly-flymake-test-sbcl-type-hints ()
+  "With a hints function, the reply carries hints; without one it doesn't."
+  (sly-flymake-test--with-sbcl
+    (let* ((text (concat "(defun f (s) (let ((n (length s))) (if (stringp s) n 0)))\n"
+                         "(declaim (ftype (function (t) fixnum) g))\n(defun g (s) (length s))\n"))
+           (with (with-temp-buffer
+                   (setq sly-flymake-hints-function #'ignore)
+                   (sly-flymake-test--run-in-sbcl (sly-flymake--form text "CL-USER" nil))))
+           (without (with-temp-buffer
+                      (sly-flymake-test--run-in-sbcl (sly-flymake--form text "CL-USER" nil))))
+           (hints (plist-get with :hints)))
+      (should-not (plist-member without :hints))
+      ;; The result type goes right after the lambda list (s).
+      ;; Array indexes are spelled the way you'd declare them.
+      (should (cl-find-if (lambda (h) (and (eq (nth 1 h) :return) (= (nth 0 h) 12)
+                                           (equal (cddr h) '("fixnum"))))
+                          hints))
+      ;; The binding's type goes after N.
+      (should (cl-find-if (lambda (h) (and (eq (nth 1 h) :bind) (= (nth 0 h) 21)
+                                           (equal (nth 2 h) "fixnum")))
+                          hints))
+      (should (cl-find-if (lambda (h) (and (eq (nth 1 h) :narrow) (equal (cddr h) '("string" "s"))))
+                          hints))
+      ;; The lens line is the DECLAIM you'd write; parameter names aren't sent.
+      (should (cl-find-if (lambda (h) (and (eq (nth 1 h) :signature)
+                                           (equal (nth 2 h) "(declaim (ftype (function (t) fixnum) f))")))
+                          hints))
+      (should-not (cl-find-if (lambda (h) (memq (nth 1 h) '(:arg :arg-cl))) hints))
+      ;; G's result comes from its DECLAIM: marked so, and no lens line.
+      (should (cl-find-if (lambda (h) (and (eq (nth 1 h) :return) (equal (cddr h) '("fixnum" "declared"))))
+                          hints))
+      (should (= 1 (cl-count :signature hints :key #'cadr)))
+      (should (cl-find-if (lambda (h) (eq (nth 2 h) :type)) hints)))))
+
+(ert-deftest sly-flymake-test-type-severities-and-hint-positions ()
+  (should (eq (sly-flymake--type :type-error) 'sly-flymake-type-error))
+  (let ((sly-flymake-type-warning-type :note))
+    (should (eq (sly-flymake--type :type-warning) 'sly-flymake-type-warning))
+    (should (eq (get 'sly-flymake-type-warning 'flymake-category) 'flymake-note)))
+  (let ((sly-flymake-type-warning-type :warning))
+    (sly-flymake--type :type-warning)
+    (should (eq (get 'sly-flymake-type-warning 'flymake-category) 'flymake-warning)))
+  (with-temp-buffer
+    (insert "abcdefghij")
+    (should (equal (sly-flymake--absolute-hints
+                    '(:hints ((2 :return "fixnum") (1 4 :type "list") (99 :bind "x") (bad)))
+                    3)
+                   '((5 :return "fixnum") (4 7 :type "list") (11 :bind "x"))))))
+
+;;; Inlay type hints (sly-flymake-hints)
+
+(defconst sly-flymake-test--hint-text
+  "(defun f (s)\n  (let ((n (length s)) (m (g s)))\n    (if (stringp s) n m)))\n")
+
+(defconst sly-flymake-test--hint-data
+  ;; As `sly-flymake--absolute-hints' gives them, for the text above.
+  '((1 :signature "(declaim (ftype (function (t) fixnum) f))") (13 :return "fixnum")
+    (24 :bind "fixnum") (39 :bind "dynamic") (67 :narrow "string" "s")
+    (16 72 :type "fixnum") (25 35 :type "fixnum") (56 67 :type "boolean")))
+
+(defmacro sly-flymake-test--with-hints (style &rest body)
+  (declare (indent 1))
+  `(with-temp-buffer
+     (insert sly-flymake-test--hint-text)
+     (let ((sly-flymake-inlay-hints-style ,style)
+           (sly-flymake-hints-ascii nil)
+           (sly-flymake-hints-placement 'end-of-line))
+       (sly-flymake-inlay-hints-mode 1)
+       (sly-flymake-hints--receive (current-buffer) sly-flymake-test--hint-data)
+       ,@body)))
+
+(ert-deftest sly-flymake-test-hints-styles ()
+  "Each style draws its own hints; → for results, ∈ for variables, no colons."
+  (sly-flymake-test--with-hints 'signatures
+    (should (equal (sly-flymake-hints--render-text)
+                   "(defun f (s) → fixnum\n  (let ((n (length s)) (m (g s)))\n    (if (stringp s) n m)))\n")))
+  (sly-flymake-test--with-hints 'bindings
+    ;; M is "dynamic": too vague, so no hint.
+    (should (string-match-p "((n ∈ fixnum (length s)) (m (g s)))" (sly-flymake-hints--render-text))))
+  (sly-flymake-test--with-hints 'full
+    (let ((text (sly-flymake-hints--render-text)))
+      (should (string-match-p "(stringp s) ⇒ s ∈ string" text))
+      (should-not (string-match-p "[a-z]: " text))))
+  (sly-flymake-test--with-hints 'lens
+    (should (string-prefix-p ";; (declaim (ftype (function (t) fixnum) f))\n(defun f (s)\n"
+                             (sly-flymake-hints--render-text))))
+  (sly-flymake-test--with-hints 'eldoc
+    (should-not sly-flymake-hints--overlays)
+    (should (equal (sly-flymake-hints--render-text) sly-flymake-test--hint-text))))
+
+(ert-deftest sly-flymake-test-hints-placement-above ()
+  "The result type can go on a line of its own above the DEFUN, indented
+with it; in-body hints stay inline."
+  (sly-flymake-test--with-hints 'full
+    (setq sly-flymake-hints-placement 'above)
+    (sly-flymake-hints--draw)
+    (should (equal (sly-flymake-hints--render-text)
+                   (concat "→ fixnum\n(defun f (s)\n"
+                           "  (let ((n ∈ fixnum (length s)) (m (g s)))\n"
+                           "    (if (stringp s) ⇒ s ∈ string n m)))\n"))))
+  (with-temp-buffer
+    (insert "(progn\n  (defun f (s) (length s)))\n")
+    (let ((sly-flymake-inlay-hints-style 'signatures) (sly-flymake-hints-ascii nil)
+          (sly-flymake-hints-placement 'above))
+      (sly-flymake-inlay-hints-mode 1)
+      (sly-flymake-hints--receive (current-buffer) '((22 :return "fixnum")))
+      (should (equal (sly-flymake-hints--render-text)
+                     "(progn\n  → fixnum\n  (defun f (s) (length s)))\n"))
+      ;; A result its DECLAIM FTYPE already gives: nothing above, but still
+      ;; shown at the end of the line.
+      (sly-flymake-hints--receive (current-buffer) '((22 :return "fixnum" "declared")))
+      (should-not sly-flymake-hints--overlays)
+      (setq sly-flymake-hints-placement 'end-of-line)
+      (sly-flymake-hints--draw)
+      (should (equal (sly-flymake-hints--render-text)
+                     "(progn\n  (defun f (s) → fixnum (length s)))\n")))))
+
+(ert-deftest sly-flymake-test-hints-ascii-and-vague ()
+  "The ASCII fallback, and no hint that says only number or t."
+  (sly-flymake-test--with-hints 'full
+    (setq sly-flymake-hints-ascii t)
+    (sly-flymake-hints--draw)
+    (let ((text (sly-flymake-hints--render-text)))
+      (should (string-match-p "(defun f (s) -> fixnum" text))
+      (should (string-match-p "(n <fixnum> (length s))" text))
+      (should (string-match-p "(stringp s) => s <string>" text))))
+  (with-temp-buffer
+    (insert sly-flymake-test--hint-text)
+    (let ((sly-flymake-inlay-hints-style 'bindings) (sly-flymake-hints-ascii nil))
+      (sly-flymake-inlay-hints-mode 1)
+      (sly-flymake-hints--receive (current-buffer) '((13 :return "number") (24 :bind "t")))
+      (should-not sly-flymake-hints--overlays))))
+
+(ert-deftest sly-flymake-test-hints-type-at-point ()
+  "The echo area gets the smallest form around point."
+  (sly-flymake-test--with-hints 'eldoc
+    (goto-char 30)                      ; inside (length s)
+    (should (string-match-p "\\`(length s) → fixnum\\'"
+                            (substring-no-properties (sly-flymake-hints--eldoc))))
+    (goto-char 60)                      ; inside (stringp s)
+    (should (string-match-p "→ boolean\\'" (sly-flymake-hints--eldoc)))
+    (goto-char 1)
+    (should-not (sly-flymake-hints--eldoc))))
+
+(ert-deftest sly-flymake-test-hints-mode-on-and-off ()
+  (sly-flymake-test--with-hints 'full
+    (should (eq sly-flymake-hints-function #'sly-flymake-hints--receive))
+    (should (memq #'sly-flymake-hints--eldoc eldoc-documentation-functions))
+    (should sly-flymake-hints--overlays)
+    (sly-flymake-inlay-hints-mode -1)
+    (should-not sly-flymake-hints-function)
+    (should-not sly-flymake-hints--overlays)
+    (should-not (cl-some (lambda (o) (overlay-get o 'sly-flymake-hint))
+                         (overlays-in (point-min) (point-max))))))
 
 ;;; Image macros: cache keys, opaque macros
 
@@ -576,6 +789,166 @@ WRAPPER, a format string with one ~A, wraps the printed form."
       (should-not (sly-flymake-test--hints))
       (should-not (cl-remove-if-not (lambda (o) (overlay-get o 'sly-sync-marks))
                                     (overlays-in (point-min) (point-max)))))))
+
+(ert-deftest sly-flymake-test-hints-do-not-stack-on-revert ()
+  "Reverting reruns the major mode; the old labels must not stay behind."
+  (require 'sly-flymake-hints)
+  (let ((file (make-temp-file "slyfly-revert" nil ".lisp" "(defun f (x) x)\n"))
+        (sly-sync-marks-style 'inline)
+        (lisp-mode-hook (list (lambda ()
+                                (sly-sync-marks-mode 1)
+                                (sly-flymake-inlay-hints-mode 1)))))
+    (unwind-protect
+        (with-current-buffer (find-file-noselect file)
+          (unwind-protect
+              (cl-flet ((labels-of (kind)
+                          (cl-count-if (lambda (o) (eq (overlay-get o 'sly-hint-kind) kind))
+                                       (overlays-in (point-min) (point-max)))))
+                (dotimes (_ 3)
+                  (sly-sync-marks--draw '((0 15 :edited "m" "edited")))
+                  (sly-flymake-hints--receive (current-buffer) '((14 :return "fixnum")))
+                  (should (= 1 (labels-of 'sync)))
+                  (should (= 1 (labels-of 'type)))
+                  (revert-buffer t t)
+                  (should (= 0 (labels-of 'sync)))
+                  (should (= 0 (labels-of 'type)))))
+            (sly-sync-marks-mode -1)
+            (set-buffer-modified-p nil)
+            (kill-buffer)))
+      (delete-file file))))
+
+;;; Hints and edits
+
+(ert-deftest sly-flymake-test-sbcl-bind-hint-after-its-own-variable ()
+  "Not after the same name further on, as in (s (string-trim \" \" s))."
+  (sly-flymake-test--with-sbcl
+    (let* ((text (concat "(defun a (s n) (let ((s (string-trim \" \" s))\n"
+                         "  ( ; s\n   n (length n)) (cl-user::k(length s))) (list s n k)))"))
+           (hints (plist-get (with-temp-buffer
+                               (setq sly-flymake-hints-function #'ignore)
+                               (sly-flymake-test--run-in-sbcl (sly-flymake--form text "CL-USER" nil)))
+                             :hints))
+           (ends (sort (mapcar #'car (cl-remove :bind hints :key #'cadr :test-not #'eq)) #'<)))
+      (should (equal ends (mapcar (lambda (s) (+ (string-search s text) (length s)))
+                                  '("(let ((s" "   n" "cl-user::k"))))
+      ;; Lengths read as FIXNUM, however this SBCL spells an array index.
+      (should (= 2 (cl-count-if (lambda (h) (and (eq (nth 1 h) :bind) (equal (nth 2 h) "fixnum")))
+                                hints))))))
+
+(ert-deftest sly-flymake-test-hints-late-reply-dropped ()
+  (sly-flymake-test--with-fake-lisp
+    (sly-flymake-test--in-lisp-buffer "(defun f (x) 1)"
+      (let ((sly-flymake-inlay-hints-style 'signatures) (sly-flymake-hints-ascii nil)
+            (reply '(:ok (:diagnostics nil :hints ((12 :return "fixnum")) :stats nil))))
+        (sly-flymake-inlay-hints-mode 1)
+        (sly-flymake-backend #'ignore)
+        (goto-char 1)
+        (insert ";; hey\n")
+        (sly-flymake-test--answer reply)
+        (should (equal (sly-flymake-hints--render-text) ";; hey\n(defun f (x) 1)"))
+        ;; An unchanged buffer still gets them.
+        (delete-region 1 8)
+        (sly-flymake-backend #'ignore)
+        (sly-flymake-test--answer reply)
+        (should (equal (sly-flymake-hints--render-text) "(defun f (x) → fixnum 1)"))))))
+
+(ert-deftest sly-flymake-test-hints-emptied-buffer ()
+  (sly-flymake-test--with-fake-lisp
+    (sly-flymake-test--in-lisp-buffer "(defun f (x) 1)"
+      (let ((sly-flymake-inlay-hints-style 'signatures))
+        (sly-flymake-inlay-hints-mode 1)
+        (sly-flymake-hints--receive (current-buffer) '((13 :return "fixnum")))
+        ;; Even when the edit itself went unnoticed.
+        (let ((inhibit-modification-hooks t)) (erase-buffer))
+        (should sly-flymake-hints--overlays)
+        (sly-flymake-backend #'ignore)
+        (should-not sly-flymake-hints--overlays)
+        (should-not sly-flymake-hints--last)))))
+
+(ert-deftest sly-flymake-test-hints-go-with-deleted-form ()
+  (dolist (placement '(end-of-line above))
+    (dolist (backspace '(nil t))
+      (sly-flymake-test--in-lisp-buffer "(defun f (x) 1)\n(defun g (y) 2)"
+        (let ((sly-flymake-inlay-hints-style 'signatures) (sly-flymake-hints-ascii nil)
+              (sly-flymake-hints-placement placement))
+          (sly-flymake-inlay-hints-mode 1)
+          (sly-flymake-hints--receive (current-buffer) '((13 :return "fixnum") (29 :return "bit")))
+          ;; An edit elsewhere in the form keeps its hint.
+          (goto-char 15) (delete-char -1) (insert "3")
+          (should (= 2 (length sly-flymake-hints--overlays)))
+          (if backspace
+              (progn (goto-char 16) (dotimes (_ 15) (delete-char -1)) (delete-char 1))
+            (delete-region 1 17))
+          (should (= 1 (length sly-flymake-hints--overlays)))
+          (should (equal (sly-flymake-hints--render-text)
+                         (if (eq placement 'above) "→ bit\n(defun g (y) 2)"
+                           "(defun g (y) → bit 2)"))))))))
+
+(ert-deftest sly-flymake-test-hints-old-positions-unused-after-edit ()
+  (sly-flymake-test--in-lisp-buffer "(defun f (x) 1)\n(defun g (y) 2)"
+    (let ((sly-flymake-inlay-hints-style 'signatures) (sly-flymake-hints-ascii nil)
+          (sly-flymake-hints-placement 'end-of-line)
+          (hints '((13 :return "fixnum") (29 :return "bit") (17 32 :type "bit"))))
+      (sly-flymake-inlay-hints-mode 1)
+      (sly-flymake-hints--receive (current-buffer) hints)
+      (goto-char 20)
+      (should (sly-flymake-hints--eldoc))
+      (delete-region 1 17)
+      (goto-char (point-max)) (insert "\n(defun h (z) (list z z z))")
+      (goto-char 20)
+      (should-not (sly-flymake-hints--eldoc))
+      ;; An option changed: G must not get F's type, and a new check is due.
+      (let ((flymake-mode t) (asked nil))
+        (cl-letf (((symbol-function 'flymake-start) (lambda (&rest _) (setq asked t))))
+          (sly-flymake-hints--redraw-all))
+        (should asked))
+      (should (string-prefix-p "(defun g (y) → bit 2)" (sly-flymake-hints--render-text)))
+      (sly-flymake-hints--receive (current-buffer) '((1 16 :type "bit")))
+      (goto-char 3)
+      (should (sly-flymake-hints--eldoc)))))
+
+(ert-deftest sly-flymake-test-hints-eldoc-narrowed ()
+  (sly-flymake-test--in-lisp-buffer "(defun f (x)\n  (length x))"
+    (let ((sly-flymake-hints-ascii nil))
+      (sly-flymake-inlay-hints-mode 1)
+      (sly-flymake-hints--receive (current-buffer) '((1 27 :type "fixnum")))
+      (narrow-to-region 16 26)
+      (goto-char 18)
+      (should (equal (substring-no-properties (sly-flymake-hints--eldoc))
+                     "(defun f (x)… → fixnum"))
+      (should (= (point-min) 16)))))
+
+;; No Lisp answers here: the label must go with the text, not with the next reply.
+(ert-deftest sly-flymake-test-sync-mark-goes-with-deleted-form ()
+  (dolist (style '(inline above left-fringe))
+    (dolist (how '(all backspace header))
+      (sly-flymake-test--in-lisp-buffer "(defun foo (a)\n  a)\n(defun bar () 1)\n"
+        (lisp-mode)
+        (setq-local sly-sync-marks-mode t)
+        (let ((sly-sync-marks-style style))
+          (sly-sync-marks--draw '((0 19 :missing "m" "not loaded")
+                                  (20 36 :missing "m" "not loaded")))
+          (pcase how
+            ('all (delete-region 1 21))
+            ('backspace (goto-char 20) (dotimes (_ 19) (delete-char -1)))
+            ('header (delete-region 1 15)))
+          ;; Only an inline label can tell that just the header went.
+          (let ((left (if (and (eq how 'header) (not (eq style 'inline))) 2 1)))
+            (should (= left (length sly-sync-marks--overlays)))
+            (should (= left (cl-count-if (lambda (o) (overlay-get o 'sly-sync-marks))
+                                         (overlays-in (point-min) (point-max)))))
+            (should (= (if (eq style 'left-fringe) 0 left)
+                       (length (sly-flymake-test--hints))))))))))
+
+(ert-deftest sly-flymake-test-sync-mark-stays-on-partial-edit ()
+  (sly-flymake-test--in-lisp-buffer "(defun foo (a) a)"
+    (lisp-mode)
+    (setq-local sly-sync-marks-mode t)
+    (let ((sly-sync-marks-style 'inline))
+      (sly-sync-marks--draw '((0 17 :missing "m" "not loaded")))
+      (delete-region 8 11)
+      (should (= 1 (length sly-sync-marks--overlays)))
+      (should (= 1 (length (sly-flymake-test--hints)))))))
 
 (ert-deftest sly-flymake-test-sync-hint-redraw-all-switches-style ()
   (sly-flymake-test--in-lisp-buffer "(defun foo (a) body)"
@@ -978,7 +1351,10 @@ Hidden marks are reset."
            (form (sly-flymake--load-form sly-flymake-lisp-file "SLYNK-FLYMAKE")))
       (should (member text (flatten-tree form)))
       (should-not (member sly-flymake-lisp-file (flatten-tree form)))
-      (should-not (sly-flymake--load-form sly-flymake-lisp-file "SLYNK-FLYMAKE"))
+      ;; The second time only waits for a load still running in another request.
+      (let ((again (sly-flymake--load-form sly-flymake-lisp-file "SLYNK-FLYMAKE")))
+        (should-not (member text (flatten-tree again)))
+        (should (equal again (sly-cl-forms-wait-form "SLYNK-FLYMAKE"))))
       ;; Another package is tracked separately.
       (should (sly-flymake--load-form sly-flymake-lisp-file "OTHER"))
       ;; A failed request means the Lisp may not have it: send again.
@@ -998,6 +1374,27 @@ Hidden marks are reset."
       (should (string-match-p (format "\\`%s-[0-9a-f]\\{12\\}-.+\\.fasl\\'"
                                       (file-name-base copy))
                               (car (directory-files sly-flymake-fasl-directory nil "\\.fasl\\'")))))))
+
+(ert-deftest sly-flymake-test-sbcl-wait-form-waits-for-load ()
+  "A request told not to send the file waits until another has loaded it."
+  (sly-flymake-test--with-sbcl
+    (let ((file (make-temp-file "slyfly-slow" nil ".lisp"
+                                "(defpackage #:slyfly-slow (:use #:cl))
+(in-package #:slyfly-slow)
+(sleep 1)
+(defun ready () 42)
+")))
+      (unwind-protect
+          (let ((load-form (sly-cl-forms-load-form file "SLYFLY-SLOW" nil nil)))
+            (dolist (second (list (sly-cl-forms-wait-form "SLYFLY-SLOW") load-form))
+              (should (eql 42
+                           (sly-flymake-test--run-in-sbcl
+                           `(cl:progn
+                             (sb-thread:make-thread (cl:lambda cl:nil ,load-form))
+                             (cl:sleep 0.3)
+                             ,second
+                             (cl:funcall (cl:find-symbol "READY" "SLYFLY-SLOW"))))))))
+        (delete-file file)))))
 
 (ert-deftest sly-flymake-test-sbcl-load-form-nil-directory-loads-text ()
   (sly-flymake-test--with-sbcl
