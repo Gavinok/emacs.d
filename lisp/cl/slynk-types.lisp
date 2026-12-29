@@ -1,6 +1,7 @@
 ;;;; slynk-types.lisp: a gradual type checker for Common Lisp, for Flymake.
 ;;;;
-;;;; Prototype, SBCL only (uses sb-kernel's type algebra and info database).
+;;;; Prototype, SBCL only: it uses SBCL's type algebra and info database, all of
+;;;; it through slynk-internals.lisp.
 ;;;;
 ;;;; Two ways in:
 ;;;;   (slynk-types:check-toplevels ITEMS ...)  used by slynk-flymake: checks a
@@ -23,12 +24,13 @@
 ;;;; Severities: :TYPE-ERROR (the types can never overlap, so the call fails
 ;;;; every time it runs), :TYPE-WARNING (it may fail), :TYPE-NOTE.
 
+;; Emacs sends or loads slynk-internals first.  By hand, LOAD finds it next to this file.
 (eval-when (:compile-toplevel :load-toplevel :execute)
-  (require :sb-cltl2)
-  (require :sb-introspect))
+  (unless (find-package "SLYNK-INTERNALS")
+    (load (merge-pathnames "slynk-internals.lisp" '#.(or *compile-file-truename* *load-truename* #p"")))))
 
 (defpackage #:slynk-types
-  (:use #:cl)
+  (:use #:cl #:slynk-internals)
   (:export #:check-toplevels #:check-form #:check-defun #:reveal-type
            #:*strict* #:*loaded-date* #:print-diagnostics #:reset #:signature-of
            #:install #:uninstall
@@ -39,19 +41,13 @@
 (defvar *loaded-date* (get-universal-time))
 
 ;;; ------------------------------------------------------------------
-;;; Types: a SBCL ctype, or (:DYN . ctype) for a gradual type. (:DYN . T) is
-;;; plain DYNAMIC. (:DYN . STRING) is "unknown, but at least a string", which
-;;; is what an untyped value becomes after a STRINGP test (Elixir's
-;;; dynamic(string())).
+;;; Types: a type object of SBCL's (see slynk-internals), or (:DYN . type) for
+;;; a gradual type. (:DYN . T) is plain DYNAMIC. (:DYN . STRING) is "unknown,
+;;; but at least a string", which is what an untyped value becomes after a
+;;; STRINGP test (Elixir's dynamic(string())).
 
-(defun ct (spec) (sb-kernel:specifier-type spec))
-(defun safe-ct (spec)
-  "SPEC as a ctype, or NIL when it is not a known type (an undefined
-DEFTYPE, a class the image doesn't have yet)."
-  (let ((ty (ignore-errors (ct spec))))
-    (and ty (not (sb-kernel:contains-unknown-type-p ty)) ty)))
-(defparameter +t+ sb-kernel:*universal-type*)
-(defparameter +nil+ sb-kernel:*empty-type*)
+(defparameter +t+ +any+)
+(defparameter +nil+ +nothing+)
 (defparameter +null+ (ct 'null))
 (defparameter +not-null+ (ct '(not null)))
 
@@ -76,31 +72,87 @@ says what to declare, for the type at point when it says 'type unknown'.")
 (defun join (a b)
   (cond ((null a) b) ((null b) a)
         ((or (dyn-p a) (dyn-p b))
-         (dyn (sb-kernel:type-union (base a) (base b)) (or (dyn-reason a) (dyn-reason b))))
-        (t (sb-kernel:type-union a b))))
+         (dyn (type-or (base a) (base b)) (or (dyn-reason a) (dyn-reason b))))
+        (t (type-or a b))))
 
 (defun meet (a b)
-  (let ((m (sb-kernel:type-intersection (base a) (base b))))
+  (let ((m (type-and (base a) (base b))))
     (if (or (dyn-p a) (dyn-p b)) (dyn m (or (dyn-reason a) (dyn-reason b))) m)))
 
 (defun minus (a b)
-  (let ((m (sb-kernel:type-intersection (base a) (sb-kernel:type-negation (base b)))))
+  (let ((m (type-and (base a) (type-not (base b)))))
     (if (dyn-p a) (dyn m (dyn-reason a)) m)))
 
 (defun same-type-p (a b)
-  (and (eq (dyn-p a) (dyn-p b)) (sb-kernel:type= (base a) (base b))))
+  (and (eq (dyn-p a) (dyn-p b)) (type-equal-p (base a) (base b))))
 
 (defun show (ty)
   "TY as a type specifier. (:DYN . X) shows as X: for a person, \"an
 unknown value known to be a string\" is a string."
   (cond ((and (dyn-p ty) (eq (base ty) +t+)) 'dynamic)
-        (t (sb-kernel:type-specifier (base ty)))))
+        (t (unparse-type (base ty)))))
 
 (defun from-values (vt)
   "Single value of a values type. A T result from a stub becomes DYNAMIC:
 the stdlib says T when it means 'depends', as GETHASH and AREF do."
-  (let ((ty (sb-kernel:single-value-type vt)))
+  (let ((ty (first-value-type vt)))
     (if (eq ty +t+) (dyn) ty)))
+
+;;; WALK returns the type of a form's first value, and leaves the types of the
+;;; others in *VALUES* for the few forms that want them.  Every form that isn't
+;;; a tail call of another sets it: ONE-VALUE, NOT-FOLLOWED or GIVE.
+
+(defparameter +one-value+ (cons '() +null+) "*VALUES* of a form with a single value.")
+
+(defvar *values* nil
+  "The values after the first of the form walked last, as (TYPES . REST): the
+type of each, then that of any further one.  REST is NULL when there are no
+more, as a missing value reads as NIL.  NIL: nothing is known about them.")
+
+(defun one-value (ty) (setf *values* +one-value+) ty)
+
+(defun not-followed (fmt &rest args)
+  "An unknown result, with any number of values.  FMT and ARGS say why."
+  (setf *values* nil)
+  (dyn +t+ (apply #'because fmt args)))
+
+(defun other-value (values n)
+  "The type of value N, 0 being the second, in VALUES, a *VALUES*."
+  (cond ((null values) (dyn))
+        ((nth n (car values)))
+        (t (cdr values))))
+
+(defun other-values (vt)
+  "The values after the first of a values type, as in *VALUES*."
+  (flet ((gradual (ty) (if (eq ty +t+) (dyn) ty))
+         (maybe (ty) (type-or ty +null+)))
+    (multiple-value-bind (kind required optional more) (values-type-parts vt)
+      (ecase kind
+        (:unknown nil)
+        (:single +one-value+)
+        (:values (cons (mapcar #'gradual (cdr (append required (mapcar #'maybe optional))))
+                       (if more (gradual (maybe more)) +null+)))))))
+
+;; What a form gave, kept while others are walked: (TYPE . *VALUES*)
+(defun result (ty) (cons ty *values*))
+(defun give (result) (setf *values* (cdr result)) (car result))
+
+(defun join-results (results)
+  "What a form gives that ends in one of RESULTS."
+  (let ((values (mapcar #'cdr (remove-if #'never-returns-p results :key #'car))))
+    (setf *values*
+          (and values (notany #'null values)
+               (cons (loop for i below (reduce #'max (mapcar (lambda (v) (length (car v))) values))
+                           collect (reduce #'join (mapcar (lambda (v) (other-value v i)) values)))
+                     (reduce #'join (mapcar #'cdr values)))))
+    (reduce #'join (mapcar #'car results))))
+
+(defun same-values-p (a b)
+  (if (and a b)
+      (and (= (length (car a)) (length (car b)))
+           (every #'same-type-p (car a) (car b))
+           (same-type-p (cdr a) (cdr b)))
+      (eq a b)))
 
 (defvar *spelling* :message
   ":MESSAGE spells an array index (AND FIXNUM UNSIGNED-BYTE), close and
@@ -119,11 +171,11 @@ write them, without SBCL's internal names."
               (member (second spec) '(character base-char))
               (consp (third spec)) (null (cdr (third spec))))
          'simple-string)
-        ;; (or list (simple-array * (*)) sb-kernel:extended-sequence) and
+        ;; (or list (simple-array * (*)) extended-sequence) and
         ;; the like: SBCL's spelling of SEQUENCE
         ((and (consp spec) (eq (car spec) 'or)
-              (member 'sb-kernel:extended-sequence spec))
-         (let ((rest (remove 'sb-kernel:extended-sequence (cdr spec))))
+              (member +extended-sequence+ spec))
+         (let ((rest (remove +extended-sequence+ (cdr spec))))
            (if (and (member 'list rest)
                     (some (lambda (x) (or (member x '(vector simple-vector))
                                           (and (consp x) (member (car x) '(simple-array array vector)))))
@@ -147,6 +199,12 @@ for inlay hints."
                   ":%dynamic" "dynamic")))
 
 (defun hint-type (ty) (type-string ty :hint))
+
+(defun result-string (ty values &optional (spell #'hint-type))
+  "TY, or (values TY ...) when something is known about the other VALUES."
+  (if (and (not (never-returns-p ty)) (notevery #'unknown-p (car values)))
+      (format nil "(values~{ ~a~})" (mapcar spell (cons ty (car values))))
+      (funcall spell ty)))
 
 ;;; ------------------------------------------------------------------
 ;;; Settings and state
@@ -198,11 +256,41 @@ SBCL's own (better) undefined-function warnings.")
             (diag-message d))))
 
 ;;; ------------------------------------------------------------------
+;;; Problems in the checker itself.  An error while checking one form must not
+;;; cost you the rest, but it must not pass for a clean form either: it may be
+;;; an SBCL internal that changed.  So go on, and remember it.
+
+(defvar *problems* '() "List of (item condition), newest first.")
+(defvar *item* nil "The (FORM START END PACKAGE) being checked, if any.")
+
+(defmacro noting-problems (&body body)
+  "The values of BODY, or NIL and a note in *PROBLEMS* if it gets an error."
+  `(handler-case (progn ,@body)
+     (error (c) (push (list *item* c) *problems*) nil)))
+
+(defun problem-list ()
+  "*PROBLEMS*, oldest first, as (start end name condition), each once.  START,
+END and NAME, a string, are NIL for what isn't about one form."
+  (remove-duplicates
+   (loop for (item c) in (reverse *problems*)
+         for (form start end) = item
+         collect (list start end
+                       (and (consp form)
+                            (let ((*print-length* 4) (*print-level* 2) (*print-pretty* nil)
+                                  (*print-case* :downcase))
+                              (ignore-errors
+                               (prin1-to-string (if (consp (cdr form)) (second form) (first form))))))
+                       c))
+   ;; Forms are checked several times over, with the same error each time.
+   :test (lambda (a b) (and (eql (first a) (first b)) (eq (type-of (fourth a)) (type-of (fourth b)))))
+   :from-end t))
+
+;;; ------------------------------------------------------------------
 ;;; Signatures
 
 (defstruct sig
   (required '()) (optional '()) (rest nil) (keys '()) (keyp nil)
-  (allow-other-keys nil) (returns (dyn)) (source :unknown) (lambda-list :unknown))
+  (allow-other-keys nil) (returns (dyn)) (values nil) (source :unknown) (lambda-list :unknown))
 
 (defvar *sigs* (make-hash-table :test 'equal)
   "Signatures the checker inferred for user functions.")
@@ -219,41 +307,26 @@ SBCL's own (better) undefined-function warnings.")
   (clrhash *local-ftypes*) (clrhash *local-vartypes*) (setf *diags* '()))
 
 (defun sig-from-fun-type (ft source)
-  (if (sb-kernel:fun-type-wild-args ft)
-      (make-sig :rest +t+ :returns (from-values (sb-kernel:fun-type-returns ft))
-                :source source)
-      (make-sig :required (sb-kernel:fun-type-required ft)
-                :optional (sb-kernel:fun-type-optional ft)
-                :rest (sb-kernel:fun-type-rest ft)
-                :keyp (sb-kernel:fun-type-keyp ft)
-                :keys (mapcar (lambda (k) (cons (sb-kernel:key-info-name k)
-                                                (sb-kernel:key-info-type k)))
-                              (sb-kernel:fun-type-keywords ft))
-                :allow-other-keys (sb-kernel:fun-type-allowp ft)
-                :returns (from-values (sb-kernel:fun-type-returns ft))
-                :source source)))
+  (let ((result (function-type-result ft)) (parts (function-type-parts ft)))
+    (apply #'make-sig :returns (from-values result) :values (other-values result) :source source
+           (or parts (list :rest +t+)))))
 
 (defun valid-fun-name-p (name)
   (or (symbolp name) (and (consp name) (eq (car name) 'setf) (symbolp (second name)))))
 
 (defun declared-ftype (name)
   (or (gethash name *local-ftypes*)
-      (and (valid-fun-name-p name)
-           (eq (sb-int:info :function :where-from name) :declared)
-           (let ((ft (sb-int:info :function :type name)))
-             (and (sb-kernel:fun-type-p ft)
-                  (not (sb-kernel:contains-unknown-type-p ft))
-                  ft)))))
+      (and (valid-fun-name-p name) (declared-function-type name))))
 
 (defun struct-accessor-sig (name)
   "SBCL's derived type for a DEFSTRUCT reader says its argument is T (the
 check happens inside), so read the structure description instead."
-  (let ((st (and (symbolp name) (sb-int:info :function :source-transform name))))
-    (when (and (consp st) (typep (car st) 'sb-kernel:defstruct-description)
-               (typep (cdr st) 'sb-kernel:defstruct-slot-description))
-      (make-sig :required (list (ct (sb-kernel:dd-name (car st))))
-                :returns (let ((ty (safe-ct (sb-kernel:dsd-type (cdr st)))))
+  (multiple-value-bind (struct slot-type found) (structure-reader name)
+    (when found
+      (make-sig :required (list (ct struct))
+                :returns (let ((ty (safe-ct slot-type)))
                            (if (or (null ty) (eq ty +t+)) (dyn) ty))
+                :values +one-value+
                 :source :defstruct))))
 
 (defun fboundp* (name) (and (valid-fun-name-p name) (ignore-errors (fboundp name))))
@@ -267,6 +340,9 @@ check happens inside), so read the structure description instead."
             ;; a declaim with no result type still keeps our inferred one
             (when (and mine (dyn-p (sig-returns s)))
               (setf (sig-returns s) (sig-returns mine)))
+            ;; and one that gives only the first value, the others
+            (when (and mine (null (car (sig-values s))))
+              (setf (sig-values s) (sig-values mine)))
             (when mine (setf (sig-lambda-list s) (sig-lambda-list mine)))
             s)))
       (gethash name *sigs*)
@@ -277,9 +353,8 @@ check happens inside), so read the structure description instead."
       (and (fboundp* name)
            (not (and (symbolp name) (or (macro-function name) (special-operator-p name))))
            (not (typep (fdefinition name) 'generic-function))
-           (let ((ft (sb-int:info :function :type name)))
-             (and (sb-kernel:fun-type-p ft)
-                  (not (sb-kernel:contains-unknown-type-p ft))
+           (let ((ft (function-type name)))
+             (and ft
                   (sig-from-fun-type ft (if (and (symbolp name)
                                                  (eq (symbol-package name) (find-package :cl)))
                                             :stdlib :image)))))))
@@ -408,7 +483,7 @@ over the image's."
              (if here
                  (some (lambda (p) (condition-subtype-p p spec)) parents)
                  (let ((a (safe-ct name)) (b (safe-ct spec)))
-                   (and a b (values (sb-kernel:csubtypep a b)))))))))
+                   (and a b (subtype-p a b))))))))
 
 (defun note-event (kind what)
   (when (and *recording* *node*)
@@ -510,12 +585,7 @@ a quoted name, or by strings through UIOP:SYMBOL-CALL."
   (walk-quietly
    (lambda ()
      (let ((*macro-env*
-             (sb-cltl2:augment-environment
-              *macro-env*
-              :macro (loop for (name ll . body) in (second form)
-                           collect (list name (sb-cltl2:enclose
-                                               (sb-cltl2:parse-macro name ll body *macro-env*)
-                                               *macro-env*))))))
+             (add-macros (second form) *macro-env*)))
        (walk-body (nth-value 1 (parse-declares (cddr form))) env)))))
 
 (defun walk-symbol-macrolet (form env)
@@ -549,25 +619,28 @@ called, not where it is defined."
     (let* ((no-error (find :no-error clauses :key #'car))
            (clauses (remove :no-error clauses :key #'car))
            (made (mapcar (lambda (c) (make-clause :spec (car c))) clauses))
-           (ty (let ((*frames* (cons made *frames*)) (*exit-env* nil)) (walk expression env))))
-      (when no-error (setf ty (walk-lambda `(lambda ,@(cdr no-error)) env)))
+           (results (let ((*frames* (cons made *frames*)) (*exit-env* nil))
+                      (list (result (walk expression env))))))
+      (when no-error (setf results (list (result (walk-lambda `(lambda ,@(cdr no-error)) env)))))
       (loop for (spec ll . body) in clauses for clause in made
             do (multiple-value-bind (decls body) (parse-declares body)
                  (let* ((var (car ll))
                         (*condition-vars* (if var (acons var clause *condition-vars*) *condition-vars*))
                         (*exit-env* nil))
-                   (setf ty (join ty (walk-body body (if var
-                                                         (bind env var (or (cdr (assoc var decls))
-                                                                           (safe-ct spec)
-                                                                           (dyn +t+ (because "~a isn't a type the image knows yet" spec))))
-                                                         env)))))))
-      ty)))
+                   (push (result
+                          (walk-body body (if var
+                                              (bind env var (or (cdr (assoc var decls))
+                                                                (safe-ct spec)
+                                                                (dyn +t+ (because "~a isn't a type the image knows yet" spec))))
+                                              env)))
+                         results))))
+      (join-results (nreverse results)))))
 
 (defun walk-handler-bind (form env)
   "A handler that returns has declined, so only one that always leaves counts."
   (destructuring-bind (bindings &rest body) (cdr form)
     (let ((made (mapcar (lambda (b) (make-clause :spec (first b) :catches nil)) bindings)))
-      (prog1 (let ((*frames* (cons made *frames*))) (walk-body body env))
+      (let ((result (let ((*frames* (cons made *frames*))) (result (walk-body body env)))))
         (loop for (nil handler) in bindings for clause in made
               for lam = (cond ((and (consp handler) (eq (car handler) 'lambda)) handler)
                               ((and (consp handler) (eq (car handler) 'function)
@@ -584,27 +657,31 @@ called, not where it is defined."
                                     (sig (and name (signature-of name))))
                                (when name (note-call name '()))
                                (unless name (walk handler env))
-                               (and sig (never-returns-p (sig-returns sig))))))))))))
+                               (and sig (never-returns-p (sig-returns sig))))))))
+        (give result)))))
 
 (defun walk-restart-case (form env)
   "Walked as written: the expansion of (restart-case (error 'foo) ...) no
 longer shows FOO."
-  (let ((ty (let ((*exit-env* nil)
-                  (*frames* (cons (make-restart-frame
-                                   :restarts (loop for (name ll) in (cddr form)
-                                                   when name
-                                                     collect (cons name (or (position-if (lambda (p) (member p lambda-list-keywords)) ll)
-                                                                            (length ll)))))
-                                  *frames*)))
-              (walk (second form) env))))
-    (dolist (c (cddr form) ty)
+  (let ((results
+          (let ((*exit-env* nil)
+                (*frames* (cons (make-restart-frame
+                                 :restarts (loop for (name ll) in (cddr form)
+                                                 when name
+                                                   collect (cons name (or (position-if (lambda (p) (member p lambda-list-keywords)) ll)
+                                                                          (length ll)))))
+                                *frames*)))
+            (list (result (walk (second form) env))))))
+    (dolist (c (cddr form))
       (let ((*exit-env* nil))
-        (setf ty (join ty (walk-lambda
-                           `(lambda ,(second c)
-                              ,@(loop for rest = (cddr c) then (cddr rest)
-                                      while (member (car rest) '(:report :interactive :test))
-                                      finally (return rest)))
-                           env)))))))
+        (push (result (walk-lambda
+                       `(lambda ,(second c)
+                          ,@(loop for rest = (cddr c) then (cddr rest)
+                                  while (member (car rest) '(:report :interactive :test))
+                                  finally (return rest)))
+                       env))
+              results)))
+    (join-results (nreverse results))))
 
 ;;; Solving
 
@@ -853,15 +930,14 @@ RESTARTS: for each condition, a list of (restart arguments-needed)."
           ((eq var t) (ct '(eql t)))
           ((null var) +null+)
           ((keywordp var) (ct `(eql ,var)))
-          ((and (constantp var) (boundp var)) (sb-kernel:ctype-of (symbol-value var)))
+          ((and (constantp var) (boundp var)) (type-of-value (symbol-value var)))
           ((gethash var *local-vartypes*))
           ;; special variable: its global declaim, read from the image
-          ((eq (sb-int:info :variable :where-from var) :declared)
-           (let ((ty (sb-int:info :variable :type var)))
-             (if (sb-kernel:contains-unknown-type-p ty)
-                 (dyn +t+ (because "the type declared for ~a isn't defined yet" var))
-                 ty)))
-          ((eq (sb-int:info :variable :kind var) :special)
+          ((let ((ty (declared-variable-type var)))
+             (cond ((null ty) nil)
+                   ((type-known-p ty) ty)
+                   (t (dyn +t+ (because "the type declared for ~a isn't defined yet" var))))))
+          ((eq (variable-kind var) :special)
            (dyn +t+ (because "~a has no declared type: add (declaim (type … ~a))" var var)))
           (t (dyn +t+ (because "~a isn't a variable the checker knows" var))))))
 
@@ -870,9 +946,8 @@ RESTARTS: for each condition, a list of (restart arguments-needed)."
   (or (cdr (lookup var env))
       (and (not (lookup var env))
            (or (gethash var *local-vartypes*)
-               (and (eq (sb-int:info :variable :where-from var) :declared)
-                    (let ((ty (sb-int:info :variable :type var)))
-                      (and (not (sb-kernel:contains-unknown-type-p ty)) ty)))))))
+               (let ((ty (declared-variable-type var)))
+                 (and ty (type-known-p ty) ty))))))
 
 (defun bind (env var type &optional declared)
   "A static T (from (DECLARE (TYPE T X)), a T specializer, an FTYPE of T)
@@ -880,6 +955,27 @@ usually means 'not checked' in CL, so outside :PEDANTIC it is DYNAMIC."
   (when (and (eq type +t+) (not (eq *strict* :pedantic)))
     (setf type (dyn +t+ (because "~a has type T, which means not checked: declare a narrower type, or use pedantic strictness" var))))
   (acons var (cons type declared) env))
+
+(defun type-when-assigned (entry)
+  "What is known about the variable of ENTRY, one of ENV's, after a SETQ."
+  (destructuring-bind (var type . declared) entry
+    (declare (ignore type))
+    (cadr (first (bind '() var (or declared (assigned var)) declared)))))
+
+(defun forget-narrowing (vars env)
+  "VARS have been assigned, so what tests proved about them no longer holds.
+Changes ENV itself: whatever is walked from here on runs later."
+  (dolist (entry env)
+    (when (member (car entry) vars)
+      (setf (cadr entry) (type-when-assigned entry)))))
+
+(defun without-narrowing (vars env)
+  "ENV for code that runs at some other time, when VARS may have been assigned."
+  (let ((new env))
+    (dolist (var (remove-duplicates vars) new)
+      (let ((entry (assoc var env)))
+        (when entry
+          (push (list* var (type-when-assigned entry) (cddr entry)) new))))))
 
 (defvar *user-conses* (make-hash-table :test 'eq)
   "Every cons the user wrote. A cons not in here was made by a macro.")
@@ -901,15 +997,13 @@ member that can never fit, like (or string fixnum) passed to +. Dropped:
 number and array ranges (an INTEGER where an index is wanted), and plain
 narrowing to a subtype, like a STREAM passed where a FILE-STREAM is wanted."
   (and (eq *strict* :relaxed)
-       (or (and (sb-kernel:csubtypep a (ct 'number))
-                (sb-kernel:types-equal-or-intersect e (ct 'number)))
-           (and (sb-kernel:csubtypep a (ct 'array))
-                (sb-kernel:types-equal-or-intersect e (ct 'array)))
-           (let ((leftover (sb-kernel:type-intersection a (sb-kernel:type-negation e))))
-             (and (not (sb-kernel:types-equal-or-intersect leftover +null+))
-                  (not (and (typep a 'sb-kernel:union-type)
-                            (some (lambda (m) (not (sb-kernel:types-equal-or-intersect m e)))
-                                  (sb-kernel:union-type-types a)))))))))
+       (or (and (subtype-p a (ct 'number))
+                (types-overlap-p e (ct 'number)))
+           (and (subtype-p a (ct 'array))
+                (types-overlap-p e (ct 'array)))
+           (let ((leftover (type-and a (type-not e))))
+             (and (not (types-overlap-p leftover +null+))
+                  (notany (lambda (m) (not (types-overlap-p m e))) (union-members a)))))))
 
 (defun check-arg (actual expected what &optional form)
   "The heart of it: compare a value's type with the type wanted there.
@@ -918,12 +1012,12 @@ TYPE-WARNING: it may fail. Gradual (DYN) types and code a macro wrote get
 only the TYPE-ERROR test, so untyped code and expansions stay quiet."
   (let ((a (base actual)) (e (base expected)))
     (cond ((eq e +t+) t)
-          ((not (sb-kernel:types-equal-or-intersect a e))
+          ((not (types-overlap-p a e))
            (report :type-error form "~a is ~a, which can never be ~a" what
                    (type-string actual) (type-string expected)))
           ((or (dyn-p actual) (dyn-p expected) (not *user-call*)) t)
           ((relaxed-ok-p a e) t)
-          ((not (sb-kernel:csubtypep a e))
+          ((not (subtype-p a e))
            (report :type-warning form "~a is ~a, which may not be ~a" what
                    (type-string actual) (type-string expected))))))
 
@@ -939,7 +1033,7 @@ others are only about the placeholders of #. forms, which look the same to CASE.
   (expanding (macroexpand-1 form *macro-env*)))
 
 (defun expand-all (form)
-  (expanding (sb-cltl2:macroexpand-all form *macro-env*)))
+  (expanding (expand-all-macros form *macro-env*)))
 
 (defvar *mutated-cache* nil "BODY -> its assigned variables, for one check.")
 
@@ -989,6 +1083,8 @@ DYNAMIC; a real checker would do flow-sensitive typing instead."
                    (loop for (place) on (cdr f) by (if (member (car f) '(setq setf psetq psetf)) #'cddr #'cdr)
                          when (symbolp place) do (push place out)
                          do (when (member (car f) '(incf decf push pop)) (return))))
+                 (when (and (eq (car f) 'multiple-value-setq) (consp (cdr f)) (listp (second f)))
+                   (loop for v on (second f) while (consp v) do (push (car v) out)))
                  (loop for x on f while (consp x) do (walk (car x))))))
       (walk form))
     out))
@@ -1030,9 +1126,8 @@ predicate of every DEFSTRUCT in the image."
         (let* ((name (symbol-name op))
                (n (length name))
                (struct (and (> n 2) (string= "-P" name :start2 (- n 2))
-                            (find-symbol (subseq name 0 (- n 2)) (symbol-package op))))
-               (dd (and struct (ignore-errors (sb-kernel:find-defstruct-description struct nil)))))
-          (and dd (eq (sb-kernel:dd-predicate-name dd) op) (safe-ct struct))))))
+                            (find-symbol (subseq name 0 (- n 2)) (symbol-package op)))))
+          (and struct (structure-predicate-p op struct) (safe-ct struct))))))
 
 (defvar *aliases* '()
   "(temp . var) for macro temporaries bound to a variable, as TYPECASE,
@@ -1102,14 +1197,14 @@ ECASE and friends make: a test of the temporary is a test of the variable.")
             (hint :narrow test v (hint-type after))))))))
 
 (defvar *local-fns* '() "Names bound by FLET and LABELS around this form.")
-(defvar *blocks* '() "alist block-name -> list of result types")
+(defvar *blocks* '() "alist block-name -> what each RETURN-FROM gives, as RESULTs")
 
 (defun never-returns-p (ty) (and (not (dyn-p ty)) (eq ty +nil+)))
 
 (defun walk-body (forms env)
   "Walk FORMS in order. After a guard clause, the forms that follow know
 what it proved: after (unless x (return)), X is not NIL."
-  (let ((ty +null+))
+  (let ((ty (one-value +null+)))
     (dolist (f forms ty)
       (let ((*exit-env* nil))
         (setf ty (walk f env))
@@ -1117,17 +1212,28 @@ what it proved: after (unless x (return)), X is not NIL."
 
 (defun walk (form env)
   (cond
-    ((symbolp form) (var-type form env))
-    ((atom form) (sb-kernel:ctype-of form))
+    ((symbolp form) (one-value (var-type form env)))
+    ((atom form) (one-value (type-of-value form)))
     ((not (symbolp (car form)))         ; ((lambda ...) ...)
      (mapc (lambda (a) (walk a env)) (cdr form))
-     (dyn +t+ "a call of a LAMBDA form isn't followed yet"))
+     (not-followed "a call of a LAMBDA form isn't followed yet"))
     (t (let* ((user (user-form-p form))
               (*user-call* user)
               (*context* (if user form *context*))
               (ty (walk-compound (car form) form env)))
          (when (and user *collect*) (hint :type form ty))
          ty))))
+
+(defun bind-value (env var ty decls mutated form)
+  "ENV with VAR bound to a value of type TY, which FORM gave."
+  (let ((decl (cdr (assoc var decls))))
+    (when decl
+      (check-arg ty decl (format nil "the initial value of ~(~a~)" var) form))
+    (bind env var
+          (cond (decl decl)
+                ((member var mutated) (assigned var))
+                (t ty))
+          decl)))
 
 (defun walk-let (form env sequential)
   (destructuring-bind (bindings &rest body) (cdr form)
@@ -1136,26 +1242,66 @@ what it proved: after (unless x (return)), X is not NIL."
         (dolist (b bindings)
           (let* ((var (if (consp b) (car b) b))
                  (init (if (consp b) (second b) nil))
-                 (ity (walk init (if sequential new env)))
-                 (decl (cdr (assoc var decls))))
-            (when decl
-              (check-arg ity decl (format nil "the initial value of ~(~a~)" var)
-                         (if (consp b) (or (and (consp init) init) b) b)))
-            (when (and (consp b) (user-form-p b) (not decl))
+                 (ity (walk init (if sequential new env))))
+            (when (and (consp b) (user-form-p b) (not (assoc var decls)))
               (hint :bind b var (hint-type (if (member var mutated) (assigned var) ity))))
-            (setf new (bind new var
-                            (cond (decl decl)
-                                  ((member var mutated) (assigned var))
-                                  (t ity))
-                            decl))
+            (setf new (bind-value new var ity decls mutated
+                                  (if (consp b) (or (and (consp init) init) b) b)))
             (when (and (symbolp var) (null (symbol-package var))
                        (symbolp init) init (lookup init env) (not (member var mutated)))
               (push (cons var init) *aliases*))))
         (let ((*aliases* *aliases*)) (walk-body body new))))))
 
+(defun ignored-vars (body)
+  "The variables that the declarations at the start of BODY say to ignore."
+  (loop for f in body
+        while (and (consp f) (eq (car f) 'declare))
+        append (loop for d in (cdr f)
+                     when (and (consp d) (eq (car d) 'ignore)) append (cdr d))))
+
+(defun value-type (n result form)
+  "The type of value N, from 0, of FORM, which gave RESULT."
+  (let ((ty (if (zerop n) (car result) (other-value (cdr result) (1- n)))))
+    (if (and (plusp n) (unknown-p ty))
+        (dyn +t+ (because "the type of value ~d of ~a isn't known" (1+ n) (short form)))
+        ty)))
+
+(defun walk-multiple-value-bind (form env)
+  "Walked as written: it expands to a MULTIPLE-VALUE-CALL of a LAMBDA."
+  (destructuring-bind (vars values-form &rest body) (cdr form)
+    (let ((result (result (walk values-form env)))
+          (ignored (ignored-vars body)) (new env))
+      (multiple-value-bind (decls body) (parse-declares body)
+        (let ((mutated (mutated-vars body)))
+          (loop for var in vars for n from 0
+                for ty = (value-type n result values-form)
+                do (when (and (symbolp var) (user-form-p vars)
+                              (not (assoc var decls)) (not (member var ignored)))
+                     (hint :bind vars var (hint-type (if (member var mutated) (assigned var) ty)) n))
+                   (setf new (bind-value new var ty decls mutated values-form))))
+        (walk-body body new)))))
+
+(defun walk-the (form env)
+  (let* ((ty (walk (third form) env))
+         (vt (parse-values-type (second form)))
+         (want (and vt (first-value-type vt)))
+         ;; (the fixnum ...) says nothing about the others, not that there are none.
+         (others (and vt (eq (values-type-parts vt) :values) (car (other-values vt)))))
+    (when (and others (every (lambda (o) (type-known-p (base o))) others))
+      (setf *values*
+            (cons (loop for want in others for i from 0
+                        for ty = (other-value *values* i)
+                        do (check-arg ty want (format nil "value ~d of ~a in THE" (+ i 2) (short (third form)))
+                                      (third form))
+                        collect (meet ty want))
+                  (dyn))))
+    (cond ((not (and want (type-known-p want))) ty)
+          (t (check-arg ty want (format nil "~a in THE" (short (third form))) (third form))
+             (meet ty want)))))
+
 (defun walk-compound (op form env)
   (case op
-    ((quote) (sb-kernel:ctype-of (second form)))
+    ((quote) (one-value (type-of-value (second form))))
     ((function)
      (let ((f (second form)))
        (when (and (consp f) (eq (car f) 'lambda))
@@ -1163,17 +1309,20 @@ what it proved: after (unless x (return)), X is not NIL."
          ;; around the call. Kept in a variable or returned, who knows.
          (let ((*node* (and *callback* *node*)) (*callback* nil))
            (walk-lambda f env)))
-       (ct 'function)))
+       (one-value (ct 'function))))
     ((if)
      (destructuring-bind (test then &optional else) (cdr form)
        (walk test env)
        (multiple-value-bind (te fe) (narrow test env)
+         ;; (and x (setf x (cdr x))): X was tested before it was assigned.
+         (let ((vars (and (consp test) (mutated-vars-1 test))))
+           (when vars (forget-narrowing vars te) (forget-narrowing vars fe)))
          (narrow-hints test env te)
-         (let ((then-ty (let ((*exit-env* nil)) (walk then te)))
-               (else-ty (let ((*exit-env* nil)) (walk else fe))))
-           (setf *exit-env* (cond ((never-returns-p then-ty) fe)
-                                  ((never-returns-p else-ty) te)))
-           (join then-ty else-ty)))))
+         (let ((then (let ((*exit-env* nil)) (result (walk then te))))
+               (else (let ((*exit-env* nil)) (result (walk else fe)))))
+           (setf *exit-env* (cond ((never-returns-p (car then)) fe)
+                                  ((never-returns-p (car else)) te)))
+           (join-results (list then else))))))
     ((progn locally) (multiple-value-bind (d body) (parse-declares (cdr form))
                        (declare (ignore d)) (walk-body body env)))
     ((let) (walk-let form env nil))
@@ -1185,26 +1334,23 @@ what it proved: after (unless x (return)), X is not NIL."
               (let ((decl (declared-var-type var env)))
                 (when decl
                   (check-arg ty decl (format nil "the value assigned to ~(~a~)" var) val)))
-           finally (return ty)))
-    ((the)
-     (let ((ty (walk (third form) env))
-           (want (ignore-errors
-                  (sb-kernel:single-value-type (sb-kernel:values-specifier-type (second form))))))
-       (cond ((or (null want) (sb-kernel:contains-unknown-type-p want)) ty)
-             (t (check-arg ty want (format nil "~a in THE" (short (third form))) (third form))
-                (meet ty want)))))
+              (forget-narrowing (list var) env)
+           finally (return (one-value ty))))
+    ((the) (walk-the form env))
     ((block)
-     (let* ((*blocks* (acons (second form) (list '()) *blocks*))
-            (ty (walk-body (cddr form) env)))
-       (reduce #'join (cdr (assoc (second form) *blocks*)) :initial-value ty)))
+     (let* ((*blocks* (acons (second form) '() *blocks*))
+            (result (result (walk-body (cddr form) env))))
+       (join-results (cons result (cdr (first *blocks*))))))
     ((return-from)
-     (let ((ty (walk (third form) env))
+     (let ((result (result (walk (third form) env)))
            (cell (assoc (second form) *blocks*)))
-       (when cell (push ty (cdr cell)))
+       (when cell (push result (cdr cell)))
        +nil+))
     ((tagbody) (let ((*exit-env* nil))
+                 ;; It may go round again after any SETQ in it.
+                 (forget-narrowing (mutated-vars-1 (cdr form)) env)
                  (dolist (f (cdr form)) (when (consp f) (walk f env))))
-     +null+)
+     (one-value +null+))
     ((go) +nil+)
     ((flet labels)
      ;; local functions: walked for errors, called as DYNAMIC
@@ -1212,23 +1358,34 @@ what it proved: after (unless x (return)), X is not NIL."
        (walk-local-functions form env)))
     ;; Checked as unknown for now; walked only for what they signal.
     ((macrolet) (walk-macrolet form env)
-     (dyn +t+ (because "~a isn't followed yet" op)))
+     (not-followed "~a isn't followed yet" op))
     ((symbol-macrolet) (walk-symbol-macrolet form env)
-     (dyn +t+ (because "~a isn't followed yet" op)))
+     (not-followed "~a isn't followed yet" op))
     ((unwind-protect multiple-value-prog1)
-     (prog1 (walk (second form) env) (walk-body (cddr form) env)))
+     (let ((result (result (walk (second form) env))))
+       (walk-body (cddr form) env)
+       (give result)))
+    ((multiple-value-bind) (walk-multiple-value-bind form env))
+    ((multiple-value-list) (walk (second form) env) (one-value (ct 'list)))
+    ((nth-value)
+     (destructuring-bind (n values-form) (cdr form)
+       (walk n env)
+       (let ((result (result (walk values-form env))))
+         (one-value (if (typep n 'unsigned-byte)
+                        (value-type n result values-form)
+                        (dyn +t+ (because "which value of ~a this is depends on ~a"
+                                          (short values-form) (short n))))))))
     ((multiple-value-call)
      (mapc (lambda (a) (walk a env)) (cddr form))
-     ;; What MULTIPLE-VALUE-BIND expands to: its body is the function. Not
-     ;; type checked for now; walked only for what it signals.
+     ;; The function isn't type checked for now; walked only for what it signals.
      (walk-quietly (lambda ()
                      (let ((*callback* t))
                        (walk (second form) env)
                        (note-function-argument (second form)))))
-     (dyn +t+ (because "the checker doesn't follow the value of ~a" op)))
+     (not-followed "the checker doesn't follow the value of ~a" op))
     ((catch throw eval-when load-time-value progv)
      (mapc (lambda (a) (walk a env)) (cddr form))
-     (dyn +t+ (because "the checker doesn't follow the value of ~a" op)))
+     (not-followed "the checker doesn't follow the value of ~a" op))
     (t
      (cond ((eq op 'handler-case) (walk-handler-case form env))
            ((eq op 'handler-bind) (walk-handler-bind form env))
@@ -1238,20 +1395,20 @@ what it proved: after (unless x (return)), X is not NIL."
               (report :type-note form "~a is ~a" (short (second form)) (type-string ty))
               ty))
            ((member op *opaque-macros*)
-            (dyn +t+ (because "~a is an opaque macro, so it isn't expanded: wrap it in (the TYPE …)" op)))
+            (not-followed "~a is an opaque macro, so it isn't expanded: wrap it in (the TYPE …)" op))
            ((and (special-operator-p op) (string= (symbol-name op) "WITH-SOURCE-FORM"))
             ;; SBCL-only special form: its first argument is source, not code
             (walk-body (cddr form) env))
            ((and (special-operator-p op) (not (eq (symbol-package op) (find-package :cl))))
             ;; other implementation-only special forms (TRULY-THE, ...)
-            (dyn +t+ (because "~a is an SBCL special form the checker doesn't know" op)))
+            (not-followed "~a is an SBCL special form the checker doesn't know" op))
            ((special-operator-p op)
             (mapc (lambda (a) (walk a env)) (cdr form))
-            (dyn +t+ (because "the checker doesn't follow the value of ~a" op)))
+            (not-followed "the checker doesn't follow the value of ~a" op))
            ((macro-function op *macro-env*)
             (let ((exp (handler-case (expand-1 form) (error () :failed))))
               (if (eq exp :failed)
-                  (dyn +t+ (because "~a signalled an error when expanded" op))
+                  (not-followed "~a signalled an error when expanded" op)
                   (walk exp env))))
            (t (walk-call op form env))))))
 
@@ -1263,7 +1420,7 @@ what it proved: after (unless x (return)), X is not NIL."
 (defun walk-lambda (lam env)
   (destructuring-bind (ll &rest body) (cdr lam)
     (multiple-value-bind (decls body) (parse-declares body)
-      (let ((new env))
+      (let ((new (without-narrowing (mutated-vars body) env)))
         (dolist (v (if (listp ll) ll '()))
           (let ((v (if (consp v) (if (consp (car v)) (cadar v) (car v)) v)))
             (unless (member v lambda-list-keywords)
@@ -1295,6 +1452,8 @@ each required argument must fit the union of the methods' specializers."
                                       methods))
                       (dyn))))
     (make-sig :required req :rest +t+ :returns (if (eq returns +t+) (dyn) returns)
+              :values (and (every (lambda (m) (typep m 'sb-mop:standard-reader-method)) methods)
+                           +one-value+)
               :source :clos
               :lambda-list (ignore-errors (sb-mop:generic-function-lambda-list gf)))))
 
@@ -1348,12 +1507,15 @@ whether any of them allows other keys."
     (note-call name args)
     (when (and *handler-body* (eq name 'invoke-restart))
       (return-from walk-call +nil+))
+    (when (eq name 'values)
+      (setf *values* (cons (cdr types) +null+))
+      (return-from walk-call (if types (first types) +null+)))
     (when *where* (pushnew name *callees* :test #'equal))
     (when (member name *local-fns* :test #'equal)
       (return-from walk-call
-        (dyn +t+ (because "~a is a local function, whose result isn't followed yet: wrap the call in (the TYPE …)" name))))
+        (not-followed "~a is a local function, whose result isn't followed yet: wrap the call in (the TYPE …)" name)))
     (when (eq name 'make-instance)
-      (return-from walk-call (check-make-instance args types)))
+      (return-from walk-call (one-value (check-make-instance args types))))
     (let ((sig (or (signature-of name)
                    (and (fboundp* name) (typep (fdefinition name) 'generic-function)
                         (sb-mop:generic-function-methods (fdefinition name))
@@ -1362,12 +1524,14 @@ whether any of them allows other keys."
         ((null sig)
          (when (and *report-undefined* (not (fboundp* name)) (not (equal name *where*)))
            (report :type-warning form "undefined function ~a" name))
+         (setf *values* nil)
          (dyn +t+ (cond ((equal name *where*)
                          (because "~a calls itself, and its own result type isn't known yet: add (declaim (ftype (function (…) TYPE) ~a))" name name))
                         ((not (fboundp* name))
                          (because "~a isn't defined in the image yet: load it, or add (declaim (ftype (function (…) TYPE) ~a))" name name))
                         (t (because "SBCL has no type for ~a: add (declaim (ftype (function (…) TYPE) ~a))" name name)))))
         (t (check-call name sig args types form)
+           (setf *values* (refine-values name types (sig-values sig)))
            (let ((result (refine-result name args types (sig-returns sig))))
              (if (unknown-p result)
                  (dyn +t+ (result-reason name sig))
@@ -1392,7 +1556,7 @@ whether any of them allows other keys."
   "Results that depend on the arguments, which an FTYPE can't say. SBCL's
 compiler has a type deriver for each of these; this is the short list a
 checker needs so that everyday code reads right."
-  (flet ((all (ty) (and types (every (lambda (a) (sb-kernel:csubtypep (base a) ty)) types)
+  (flet ((all (ty) (and types (every (lambda (a) (subtype-p (base a) ty)) types)
                         (notany #'dyn-p types))))
     (or (case name
           ((+ - * 1+ 1- abs max min)
@@ -1418,9 +1582,9 @@ checker needs so that everyday code reads right."
                            types)))
              (when seq
                (cond ((dyn-p seq) (dyn (base result)))
-                     ((sb-kernel:csubtypep seq (ct 'list)) (ct 'list))
-                     ((sb-kernel:csubtypep seq (ct 'string)) (ct 'string))
-                     ((sb-kernel:csubtypep seq (ct 'vector)) (ct 'vector))))))
+                     ((subtype-p seq (ct 'list)) (ct 'list))
+                     ((subtype-p seq (ct 'string)) (ct 'string))
+                     ((subtype-p seq (ct 'vector)) (ct 'vector))))))
           ;; FIND-CLASS signals unless ERRORP is NIL, so it returns a class.
           ((find-class) (and (or (null (cdr args)) (and (second args) (constantp (second args))))
                              (ct 'class)))
@@ -1434,6 +1598,17 @@ checker needs so that everyday code reads right."
           ;; One argument asks for the position; two set it and return a boolean.
           ((file-position) (and (= (length args) 1) (ct '(or unsigned-byte null)))))
         result)))
+
+(defun refine-values (name types values)
+  "As REFINE-RESULT, for the values after the first."
+  (case name
+    ((floor ceiling truncate round)
+     (flet ((all (ty) (every (lambda (a) (subtype-p (base a) ty)) types)))
+       (let ((ty (cond ((all (ct 'integer)) (ct 'integer))
+                       ((all (ct 'rational)) (ct 'rational))
+                       (t (ct 'real)))))
+         (cons (list (if (some #'dyn-p types) (dyn ty) ty)) +null+))))
+    (t values)))
 
 (defun check-call (name sig args types form)
   (let ((nreq (length (sig-required sig)))
@@ -1487,7 +1662,7 @@ checker needs so that everyday code reads right."
           (sig-optional s) (nreverse (sig-optional s)))
     s))
 
-(defun signature-string (name sig returns)
+(defun signature-string (name sig)
   "The DECLAIM FTYPE you would write for NAME, with T for an argument of
 unknown type: (declaim (ftype (function (string &key (:start fixnum)) t) f)).
 Second and third values: its argument types, in parentheses, and its result."
@@ -1500,7 +1675,7 @@ Second and third values: its argument types, in parentheses, and its result."
                             (and (sig-keyp sig)
                                  (cons "&key" (mapcar (lambda (k) (format nil "(~(~s~) ~a)" (car k) (ty (cdr k))))
                                                       (sig-keys sig)))))))
-          (result (ty returns)))
+          (result (result-string (sig-returns sig) (sig-values sig) #'ty)))
       (values (format nil "(declaim (ftype (function ~a ~a) ~a))" arguments result
                       (let ((*print-case* :downcase)) (prin1-to-string name)))
               arguments result))))
@@ -1512,7 +1687,8 @@ Second and third values: its argument types, in parentheses, and its result."
        (= (length (sig-optional a)) (length (sig-optional b)))
        (every #'same-type-p (sig-optional a) (sig-optional b))
        (equal (mapcar #'car (sig-keys a)) (mapcar #'car (sig-keys b)))
-       (same-type-p (sig-returns a) (sig-returns b))))
+       (same-type-p (sig-returns a) (sig-returns b))
+       (same-values-p (sig-values a) (sig-values b))))
 
 (defun lambda-list-env (ll decls)
   (let ((e '()))
@@ -1530,28 +1706,36 @@ Second and third values: its argument types, in parentheses, and its result."
         (let* ((env (lambda-list-env ll decls))
                (ft (declared-ftype name))
                (env (if ft ; a declaim gives the parameter types too
-                        (let ((e env) (reqs (sb-kernel:fun-type-required ft)))
+                        (let ((e env) (reqs (getf (function-type-parts ft) :required)))
                           (loop for p in ll for ty in reqs
                                 until (member p lambda-list-keywords)
                                 do (setf e (bind e p ty ty)))
                           e)
                         env))
-               (*blocks* (acons (if (consp name) (second name) name) (list '()) '()))
-               (body-ty (with-node (name nil form) (walk-body rest env)))
-               (ret (reduce #'join (cdr (first *blocks*)) :initial-value body-ty)))
+               (*blocks* (acons (if (consp name) (second name) name) '() '()))
+               (body (result (with-node (name nil form) (walk-body rest env))))
+               (ret (join-results (cons body (cdr (first *blocks*)))))
+               (others *values*)
+               (declared (and ft (sig-from-fun-type ft :declared))))
           (when ft
-            (check-arg ret (from-values (sb-kernel:fun-type-returns ft))
+            (check-arg ret (sig-returns declared)
                        (format nil "the result of ~(~a~)" name)
-                       (or (car (last rest)) form)))
+                       (or (car (last rest)) form))
+            (when (and others (not (never-returns-p ret)))
+              (loop for want in (car (sig-values declared)) for i from 0
+                    do (check-arg (other-value others i) want
+                                  (format nil "value ~d of the result of ~(~a~)" (+ i 2) name)
+                                  (or (car (last rest)) form)))))
           (hint :return form name
-                (hint-type (if (and ft (not (dyn-p (from-values (sb-kernel:fun-type-returns ft)))))
-                                 (from-values (sb-kernel:fun-type-returns ft))
-                                 ret))
+                (if (and ft (not (dyn-p (sig-returns declared))))
+                    (result-string (sig-returns declared) (sig-values declared))
+                    (result-string ret others))
                 ll (and ft t))
           (let ((new (lambda-list-sig ll decls ret)))
+            (setf (sig-values new) others)
             ;; A DEFUN with its own DECLAIM FTYPE needs no lens line.
             (when (and *collect* (not ft))
-              (apply #'hint :signature form (multiple-value-list (signature-string name new ret))))
+              (apply #'hint :signature form (multiple-value-list (signature-string name new))))
             (setf (gethash name *sigs*) new
                   (gethash name *forms*) form)
             ;; record who calls whom, for re-checking later
@@ -1623,8 +1807,8 @@ callee signature changed, until nothing changes (mypy's trigger loop)."
   (dolist (spec (cdr form))
     (when (consp spec)
       (case (car spec)
-        (ftype (let ((ft (ignore-errors (sb-kernel:specifier-type (second spec)))))
-                 (when (and ft (sb-kernel:fun-type-p ft) (not (sb-kernel:contains-unknown-type-p ft)))
+        (ftype (let ((ft (safe-ct (second spec))))
+                 (when (and ft (function-type-p ft))
                    (dolist (n (cddr spec)) (setf (gethash n *local-ftypes*) ft)))))
         (type (let ((ty (safe-ct (second spec))))
                 (when ty (dolist (n (cddr spec)) (setf (gethash n *local-vartypes*) ty)))))))))
@@ -1704,8 +1888,9 @@ operator of the form that starts at START."
                       (token-boundary-p text (+ pos (length s))))
               return (cons pos (+ pos (length s)))))))
 
-(defun first-token-end (text start end)
+(defun first-token-end (text start end &optional (n 0))
   "Position after the first atom of the list at START in TEXT, or NIL.
+With N, after the atom that many further on, all before it being atoms too.
 Not a search for its name, which may come up again: (s (trim s))."
   (let ((pos (1+ start)))
     (loop
@@ -1714,9 +1899,10 @@ Not a search for its name, which may come up again: (s (trim s))."
       (cond ((null pos) (return nil))
             ((char= (char text pos) #\;)
              (setf pos (or (position #\Newline text :start pos :end end) end)))
-            (t (return (loop for p from pos to end
-                             when (or (= p end) (token-boundary-p text p))
-                               return p)))))))
+            (t (setf pos (loop for p from pos to end
+                               when (or (= p end) (token-boundary-p text p))
+                                 return p))
+               (when (minusp (decf n)) (return pos)))))))
 
 (defun form-range (form context range-fn text)
   "Where FORM is in TEXT: its own range if the reader recorded one, else
@@ -1735,8 +1921,8 @@ ITEMS: list of (FORM START END PACKAGE). RANGE-FN: cons -> (start . end) in
 TEXT, or NIL. Every DEFUN is checked against the others, so the order of
 definitions doesn't matter.
 BOUNDARIES: names, as strings, of functions that should handle every error.
-Returns (values diagnostics hints signals), signals as SIGNAL-REPORTS makes
-them: diagnostics are (start end severity
+Returns (values diagnostics hints signals problems), signals as SIGNAL-REPORTS
+makes them and problems as PROBLEM-LIST does: diagnostics are (start end severity
 message), hints are (position kind label) for inlay hints, with the
 variable's name after the label for :NARROW, and
 (start end :type label) for the type of each form."
@@ -1750,6 +1936,7 @@ variable's name after the label for :NARROW, and
         (*macro-env* macro-env) (*opaque-macros* opaque-macros)
         (*mutated-cache* (make-hash-table :test 'eq))
         (*nodes* '()) (*buffer-conditions* (make-hash-table :test 'eq))
+        (*problems* '()) (*item* nil)
         (out '()) (hints '()) (sites '()))
     ;; The reader's source map knows every cons the user wrote.
     (dolist (it items)
@@ -1762,20 +1949,20 @@ variable's name after the label for :NARROW, and
                (dolist (it items)
                  (destructuring-bind (form start end package) it
                    (declare (ignore start end))
-                   (let ((*package* package)
-                         (*toplevel-mutated*
-                           (or (gethash form *mutated-cache*)
-                               (setf (gethash form *mutated-cache*)
-                                     (or (ignore-errors (toplevel-mutated form)) '())))))
-                     (handler-case (setf diags (append diags (check-form-1 form)))
-                       (error () nil)))))
+                   (let* ((*package* package) (*item* it)
+                          (*toplevel-mutated*
+                            (or (gethash form *mutated-cache*)
+                                (setf (gethash form *mutated-cache*)
+                                      (or (noting-problems (toplevel-mutated form)) '())))))
+                     (noting-problems (setf diags (append diags (check-form-1 form)))))))
                (values diags *hints*))))
-      (dolist (it items) (ignore-errors (note-conditions (first it))))
+      (dolist (it items)
+        (let ((*item* it)) (noting-problems (note-conditions (first it)))))
       ;; Declaims first, then settle the inferred signatures (a function's
       ;; result can depend on one defined further down), then the real pass.
       (dolist (it items)
         (when (and (consp (first it)) (eq (car (first it)) 'declaim))
-          (let ((*package* (fourth it))) (note-declaim (first it)))))
+          (let ((*package* (fourth it)) (*item* it)) (noting-problems (note-declaim (first it))))))
       (loop repeat 3
             for before = (loop for k being the hash-keys of *sigs* using (hash-value v)
                                collect (cons k v))
@@ -1785,11 +1972,11 @@ variable's name after the label for :NARROW, and
                        (every (lambda (e) (sig-equal (cdr e) (gethash (car e) *sigs*))) before)))
       (multiple-value-bind (diags raw-hints) (let ((*recording* t)) (run collect))
         (dolist (d diags)
-          (let ((r (ignore-errors (form-range (diag-form d) (diag-context d) range-fn text))))
+          (let ((r (noting-problems (form-range (diag-form d) (diag-context d) range-fn text))))
             (when r
               (push (list (car r) (cdr r) (diag-severity d) (diag-message d)) out))))
         (dolist (h raw-hints)
-          (let ((e (ignore-errors (hint-entry h range-fn text))))
+          (let ((e (noting-problems (hint-entry h range-fn text))))
             (when e (push e hints)))))
       (setf *unknown-callees*
             (remove-duplicates
@@ -1802,12 +1989,12 @@ variable's name after the label for :NARROW, and
                                           (null (known-signals name '())))
                                   collect name))))
       ;; A bug here must not cost you the type checker's answers.
-      (ignore-errors
+      (noting-problems
        (multiple-value-bind (found signal-hints)
            (signal-reports *nodes* (solve-signals *nodes*) range-fn text boundaries)
          (setf sites found)
          (when collect (setf hints (append hints signal-hints))))))
-    (values (nreverse out) hints sites)))
+    (values (nreverse out) hints sites (problem-list))))
 
 ;;; Libraries. A loaded library's macros, packages and types are all in the
 ;;; image, so its source files are enough: nothing is compiled or loaded again.
@@ -1824,7 +2011,8 @@ variable's name after the label for :NARROW, and
   "Work out what the functions defined by ITEMS, (FORM START END PACKAGE) as
 for CHECK-TOPLEVELS, can signal, and keep it for later checks. ITEMS can come
 from many files: all are solved together, so their order doesn't matter.
-Returns how many functions there were, and how many can signal something."
+Returns how many functions there were, how many can signal something, and how
+many forms could not be checked."
   (let ((*sigs* (make-hash-table :test 'equal)) (*forms* (make-hash-table :test 'equal))
         (*deps* (make-hash-table :test 'equal)) (*local-ftypes* (make-hash-table :test 'equal))
         (*local-vartypes* (make-hash-table :test 'eq)) (*user-conses* (make-hash-table :test 'eq))
@@ -1833,13 +2021,13 @@ Returns how many functions there were, and how many can signal something."
         ;; Only affects types, and finding it out is most of a check's time.
         (*toplevel-mutated* '())
         (*nodes* '()) (*buffer-conditions* (make-hash-table :test 'eq)) (*recording* t)
-        (*collect* nil) (*hints* '()) (*diags* '()))
+        (*collect* nil) (*hints* '()) (*diags* '()) (*problems* '()))
     (dolist (it items)
-      (let ((*package* (fourth it)))
-        (handler-case (check-form-1 (first it)) (error () nil))))
+      (let ((*package* (fourth it)) (*item* it))
+        (noting-problems (check-form-1 (first it)))))
     (solve-signals *nodes* :summarize t)
     (let ((functions (remove :local *nodes* :key #'node-key)))
-      (values (length functions) (count-if #'node-out functions)))))
+      (values (length functions) (count-if #'node-out functions) (length *problems*)))))
 
 (defun unknown-callees ()
   "Functions of other packages that this check found called, about which
@@ -2005,10 +2193,17 @@ for ERROR and SERIOUS-CONDITION, which would cover everything."
         (:type (when r (list* (car r) (cdr r) :type (hint-type (first data))
                               (let ((why (and (unknown-p (first data)) (dyn-reason (first data)))))
                                 (and why (list why))))))
-        ;; after the variable's name in (VAR INIT)
+        ;; after the variable's name in (VAR INIT), or as number N of (VAR VAR ...)
         (:bind (when r
-                 (let ((pos (first-token-end text (car r) (cdr r))))
-                   (when pos (list pos :bind (second data))))))
+                 (destructuring-bind (var label &optional n) data
+                   (let ((pos (first-token-end text (car r) (cdr r) (or n 0))))
+                     ;; #+, #| and such in the list throw the counting off.
+                     (when (and pos
+                                (or (null n)
+                                    (let ((from (- pos (length (symbol-name var)))))
+                                      (and (> from (car r))
+                                           (string-equal (symbol-name var) text :start2 from :end2 pos)))))
+                       (list pos :bind label))))))
         ;; after the lambda list of a DEFUN
         (:return (when r
                    (destructuring-bind (name label ll declared) data

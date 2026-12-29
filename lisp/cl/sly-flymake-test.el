@@ -481,6 +481,159 @@ Positions point at the argument, and SBCL's own type warnings aren't repeated."
       (should (= 1 (cl-count :signature hints :key #'cadr)))
       (should (cl-find-if (lambda (h) (eq (nth 2 h) :type)) hints)))))
 
+(ert-deftest sly-flymake-test-sbcl-type-multiple-values ()
+  "MULTIPLE-VALUE-BIND gives each variable its type, and its body is checked."
+  (sly-flymake-test--with-sbcl
+    (let* ((text (concat
+                  ;; USE comes first: TWO's values must reach it all the same.
+                  "(defun use () (multiple-value-bind (a ; b\n b c) (two 1) (list (+ a 1) (length b) c)))\n"
+                  "(defun two (x) (when x (return-from two (values 1 :k))) (values 2 :l))\n"
+                  "(defun quiet (s) (multiple-value-bind (q r) (floor s) (declare (ignore q)) r))\n"
+                  "(defun nth-one (s) (nth-value 1 (parse-integer s)))\n"
+                  "(defun up (s) (string-upcase (nth-one s)))\n"
+                  "(declaim (ftype (function (t) (values list string)) says))\n"
+                  "(defun says (x) (values (list x) 3))\n"
+                  "(defun may (x) (multiple-value-bind (m n) (if x (values 1 2) 3) (list m (+ n 1))))\n"
+                  ;; Nothing is known here, so nothing may be said.
+                  "(defun unknown (f) (multiple-value-bind (u v) (funcall f) (list (+ u 1) (length v))))\n"
+                  "(defun only-first (f) (multiple-value-bind (o p) (the fixnum (funcall f)) (list o (length p))))\n"))
+           (result (with-temp-buffer
+                     (setq sly-flymake-hints-function #'ignore)
+                     (sly-flymake-test--run-in-sbcl (sly-flymake--form text "CL-USER" nil))))
+           (hints (plist-get result :hints))
+           (diags (sly-flymake-test--type-diags result)))
+      (should-not (plist-get result :problems))
+      (cl-flet ((hint (kind before)
+                  (nth 2 (cl-find-if (lambda (h) (and (eq (nth 1 h) kind)
+                                                      (= (nth 0 h) (+ (string-search before text) (length before)))))
+                                     hints)))
+                (diag (form)
+                  (cl-loop for (start end severity message) in diags
+                           when (equal form (substring text start end))
+                           return (list severity message))))
+        ;; Each after its own variable, whatever a comment says.
+        (should (equal "(integer 1 2)" (hint :bind "bind (a")))
+        (should (equal "(member :k :l)" (hint :bind "; b\n b")))
+        (should (equal "null" (hint :bind "; b\n b c")))
+        (should-not (hint :bind "bind (q"))
+        (should (hint :bind "bind (q r"))
+        (should (equal "(values (integer 1 2) (member :k :l))" (hint :return "defun two (x)")))
+        (should (cl-find "(declaim (ftype (function (t) (values (integer 1 2) (member :k :l))) two))"
+                         hints :key #'caddr :test #'equal))
+        (should (equal "(values list string)" (hint :return "defun says (x)")))
+        (should (eq :type-error (car (diag "b"))))
+        (should (eq :type-error (car (diag "(nth-one s)"))))
+        (should (string-match-p "value 2 of the result of says is .*never be string"
+                                (cadr (diag "(values (list x) 3)"))))
+        (should (eq :type-warning (car (diag "n"))))
+        (should (= 4 (length diags)))))))
+
+(ert-deftest sly-flymake-test-sbcl-type-assigned-after-test ()
+  "What a test proved about a variable ends where the variable is assigned."
+  (sly-flymake-test--with-sbcl
+    (cl-flet ((errors (text)
+                ;; Ours, or SBCL's where it found the same.
+                (cl-remove-if-not (lambda (d) (memq (nth 2 d) '(:type-error :warning)))
+                                  (plist-get (with-temp-buffer
+                                               (sly-flymake-test--run-in-sbcl
+                                                (sly-flymake--form text "CL-USER" nil)))
+                                             :diagnostics))))
+      (should-not
+       (errors (concat
+                "(defun a (x) (when (null x) (setf x (random 9)) (+ x 1)))\n"
+                "(defun b (x) (when (stringp x) (setf x (intern x)) (symbol-name x)))\n"
+                "(defun c (x) (when (null x) (multiple-value-setq (x) (floor 3 2)) (+ x 1)))\n"
+                "(defun d (x) (when (null x) (dotimes (i 3) (when (plusp i) (print (+ x 1))) (setf x i))))\n"
+                "(defun e (x) (if (and x (setf x (cdr x))) (car x) 1))\n"
+                "(defun f (x) (when (null x) (mapc (lambda (y) (print (+ x y))) (list (setf x 1)))))\n"
+                "(defmethod g ((x string)) (setf x (intern x)) (symbol-name x))\n")))
+      ;; It still holds up to there, and a later test counts again.
+      (should (= 2 (length (errors (concat
+                                    "(defun h (x) (when (null x) (print (+ x 1)) (setf x 1)))\n"
+                                    "(defun i (x) (setf x (car x)) (when (stringp x) (+ x 1)))\n"))))))))
+
+;;; slynk-internals.lisp, and the type checker against real runs
+
+(defun sly-flymake-test--sbcl-value (&rest args)
+  "What the last form among ARGS, options for SBCL, prints last."
+  (with-temp-buffer
+    (let* ((default-directory sly-flymake--dir)
+           (status (apply #'call-process "sbcl" nil t nil "--noinform" "--non-interactive"
+                          "--no-userinit" "--no-sysinit" args)))
+      (unless (eql status 0) (ert-fail (buffer-string)))
+      (downcase-region (point-min) (point-max))
+      (goto-char (point-max))
+      (backward-sexp)
+      (read (current-buffer)))))
+
+(ert-deftest sly-flymake-test-sbcl-internals ()
+  "Everything we use from inside SBCL still works, and has a test."
+  (skip-unless (executable-find "sbcl"))
+  (should-not (sly-flymake-test--sbcl-value
+               "--load" "slynk-internals.lisp" "--load" "slynk-internals-test.lisp"
+               "--eval" "(print (slynk-internals-test:run))")))
+
+(ert-deftest sly-flymake-test-lisp-packages-not-slys ()
+  "SLY defines no package with a name of ours: ours would then never load."
+  (skip-unless (locate-library "sly"))
+  (let ((names (mapcar #'file-name-base
+                       (list sly-flymake-internals-file sly-flymake-lisp-file sly-flymake-types-file))))
+    (dolist (file (directory-files-recursively (file-name-directory (locate-library "sly")) "\\.lisp\\'"))
+      (with-temp-buffer
+        (insert-file-contents file)
+        (should-not (and (re-search-forward (format "(defpackage[ \t\n]+[#:]*%s\\_>" (regexp-opt names)) nil t)
+                         (list file (match-string 0))))))))
+
+(ert-deftest sly-flymake-test-lisp-files-have-systems ()
+  "A Slynk loaded through ASDF finds our modules by their .asd files."
+  (dolist (file (list sly-flymake-internals-file sly-flymake-lisp-file sly-flymake-types-file))
+    (should (file-exists-p (concat (file-name-sans-extension file) ".asd")))))
+
+(ert-deftest sly-flymake-test-sbcl-files-compile ()
+  "Without a warning: when compiling fails, the source is loaded and nobody is told."
+  (skip-unless (executable-find "sbcl"))
+  (should-not
+   (sly-flymake-test--sbcl-value
+    "--eval"
+    "(let ((failed '()))
+       (dolist (name '(\"slynk-internals\" \"slynk-flymake\" \"slynk-types\"))
+         (let ((fasl (format nil \"/tmp/~a-~36r.fasl\" name (random (expt 36 9) (make-random-state t)))))
+           (unwind-protect
+                (multiple-value-bind (out warnings failure) (compile-file name :output-file fasl)
+                  (declare (ignore warnings))
+                  (when (or (null out) failure) (push name failed))
+                  (when out (load out)))
+             (when (probe-file fasl) (delete-file fasl)))))
+       (print failed))")))
+
+(ert-deftest sly-flymake-test-sbcl-internals-only-in-one-file ()
+  "SBCL's internal packages are named in slynk-internals.lisp and nowhere else."
+  (dolist (file (list sly-flymake-lisp-file sly-flymake-types-file))
+    (with-temp-buffer
+      (insert-file-contents file)
+      (let ((case-fold-search t))
+        (should-not (and (re-search-forward "\\_<sb-\\(?:c\\|kernel\\|int\\|impl\\|vm\\|pcl\\|di\\):" nil t)
+                         (list file (line-number-at-pos)
+                               (buffer-substring (line-beginning-position) (line-end-position)))))))))
+
+(ert-deftest sly-flymake-test-sbcl-types-fuzz ()
+  "The checker's claims about random functions hold when those run."
+  (skip-unless (executable-find "sbcl"))
+  (should-not (sly-flymake-test--sbcl-value
+               "--load" "slynk-types.lisp" "--load" "slynk-types-fuzz.lisp"
+               "--eval" "(print (values (slynk-types-fuzz:run 1 1500)))")))
+
+(ert-deftest sly-flymake-test-sbcl-included-structure-in-sync ()
+  "The slots of an included structure aren't a difference."
+  (skip-unless (executable-find "sbcl"))
+  (should (equal '(nil t)
+                 (sly-flymake-test--sbcl-value
+                  "--load" "slynk-flymake.lisp"
+                  "--eval" "(progn (defstruct base a) (defstruct (kid (:include base)) b))"
+                  "--eval" "(flet ((differs (form) (and (slynk-flymake::shape-mismatch :structure 'kid form) t)))
+                              (print (list (differs '(defstruct (kid (:include base)) b))
+                                           (differs '(defstruct (kid (:include base)) b c)))))"))))
+
 (ert-deftest sly-flymake-test-sbcl-type-unknown-reasons ()
   "An unknown type comes with what to declare to make it known."
   (sly-flymake-test--with-sbcl
@@ -520,6 +673,48 @@ Positions point at the argument, and SBCL's own type warnings aren't repeated."
                     (and (cl-find-if (lambda (d) (string-match-p "Duplicate key" (nth 3 d)))
                                      (plist-get result :diagnostics))
                          t)))))))
+
+(ert-deftest sly-flymake-test-sbcl-checker-problems-reported ()
+  "An error inside the type checker is said, not passed off as clean code."
+  (sly-flymake-test--with-sbcl
+    (with-temp-buffer
+      (setq sly-flymake-hints-function #'ignore)
+      (let* ((form (lambda (text) (sly-flymake--form text "CL-USER" nil)))
+             (good "(defun l (p) (format nil \"~a\" p))\n(defun u (p) (+ 1 (l p)))")
+             (replies
+              (sly-flymake-test--run-in-sbcl
+               `(cl:list ,(funcall form good)
+                         ;; Trips the checker up too, but it's the code's fault.
+                         ,(funcall form "(defun f (x) (if))")
+                         (cl:progn
+                          ;; As if an SBCL internal had changed.
+                          (cl:setf (cl:fdefinition (cl:find-symbol "FROM-VALUES" "SLYNK-TYPES"))
+                                   (cl:lambda (cl:&rest x) (cl:declare (cl:ignore x))
+                                              (cl:error "changed")))
+                          ,(funcall form good))))))
+        (should-not (plist-get (nth 0 replies) :problems))
+        (should (cl-find :type-error (plist-get (nth 0 replies) :diagnostics) :key #'caddr))
+        (should-not (plist-get (nth 1 replies) :problems))
+        (should (equal '("simple-error: changed (in l, u)")
+                       (plist-get (nth 2 replies) :problems)))))))
+
+(ert-deftest sly-flymake-test-checker-problems-shown ()
+  "In the mode line and the status, until a check without any."
+  (sly-flymake-test--with-fake-lisp
+    (sly-flymake-test--in-lisp-buffer "(defun f () 1)"
+      (let ((r (sly-flymake-test--reporter)))
+        (sly-flymake-backend (car r))
+        (sly-flymake-test--answer
+         '(:ok (:diagnostics ((1 3 :warning "w" nil)) :stats nil :problems ("oops (in f)" "two"))))
+        ;; What was found still counts.
+        (should (= 1 (length (caar (funcall (cdr r))))))
+        (should (string-match-p "types!" (sly-flymake--lighter)))
+        (cl-letf (((symbol-function 'sly-connection-name) (lambda (&rest _) "sbcl")))
+          (should (string-match-p "INCOMPLETE.*\n    oops (in f)\n    two"
+                                  (string-join (sly-flymake--status-lines) "\n"))))
+        (sly-flymake-backend (car r))
+        (sly-flymake-test--answer '(:ok (:diagnostics nil :stats nil)))
+        (should (equal " SlyFly" (sly-flymake--lighter)))))))
 
 (ert-deftest sly-flymake-test-type-severities-and-hint-positions ()
   (should (eq (sly-flymake--type :type-error) 'sly-flymake-type-error))
@@ -1417,7 +1612,10 @@ Hidden marks are reset."
   "The Lisp can't see the file: the text in the form is enough."
   (sly-flymake-test--with-sbcl
     (let* ((copy (sly-flymake-test--copy-lisp-file))
-           (form (sly-flymake--load-form copy "SLYNK-FLYMAKE"))
+           (form `(cl:progn ,(sly-flymake--load-form sly-flymake-internals-file "SLYNK-INTERNALS")
+                            ,(sly-flymake--load-form copy "SLYNK-FLYMAKE")))
+           ;; Not found by accident next to the test.
+           (default-directory temporary-file-directory)
            (probe "(cl:progn ~A (cl:and (cl:find-package \"SLYNK-FLYMAKE\") t))"))
       (delete-file copy)
       (should-not (file-exists-p copy))

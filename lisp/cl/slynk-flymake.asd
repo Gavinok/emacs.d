@@ -3,4 +3,5 @@
 ;;;; (see sly-cl-forms-require).  SBCL only.
 (asdf:defsystem "slynk-flymake"
   :description "Lisp side of sly-flymake.el and sly-sync-marks.el, for SLY."
+  :depends-on ("slynk-internals")
   :components ((:file "slynk-flymake")))

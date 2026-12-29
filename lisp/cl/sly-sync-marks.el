@@ -917,7 +917,7 @@ The header is the operator, name and lambda list."
 
 (defun sly-sync-marks--require-module ()
   "Load the Lisp side (slynk-flymake) into this connection, if it can."
-  (sly-cl-forms-require (list sly-flymake-lisp-file)))
+  (sly-cl-forms-require (list sly-flymake-internals-file sly-flymake-lisp-file)))
 
 (defvar sly-sync-marks--path)
 

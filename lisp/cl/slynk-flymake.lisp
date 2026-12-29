@@ -1,11 +1,13 @@
 ;;;; slynk-flymake.lisp: check a buffer with SBCL's compiler without running it.
 ;;;;
-;;;; Prototype, SBCL only (uses sb-c / sb-kernel internals).
+;;;; Prototype, SBCL only; its internals are used through slynk-internals.lisp.
 ;;;;
 ;;;; Entry point: (slynk-flymake:check-buffer TEXT PACKAGE-NAME &key buffer-id clear-cache hints)
 ;;;; returns (:diagnostics ((start end severity message data) ...) :hints (...)
 ;;;;          :signals ((start end kind conditions message ranks restarts) ...) :stats (...))
 ;;;; with 0-based character offsets into TEXT.  :hints is there only when asked for.
+;;;; :problems (string ...) is there when the type checker itself got an error, so
+;;;; that what it didn't get to doesn't look clean.
 ;;;;
 ;;;; When slynk-types.lisp is loaded too, its type checker runs over the same
 ;;;; forms after SBCL, adding :type-error, :type-warning and :type-note
@@ -27,8 +29,13 @@
 (eval-when (:compile-toplevel :load-toplevel :execute)
   (require :sb-introspect))
 
+;; Emacs sends or loads slynk-internals first.  By hand, LOAD finds it next to this file.
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (unless (find-package "SLYNK-INTERNALS")
+    (load (merge-pathnames "slynk-internals.lisp" '#.(or *compile-file-truename* *load-truename* #p"")))))
+
 (defpackage #:slynk-flymake
-  (:use #:cl)
+  (:use #:cl #:slynk-internals)
   (:export #:check-buffer #:clear-cache #:*report-notes* #:*use-typed-holes* #:*opaque-macros*
            #:*type-check* #:*type-strictness*
            #:sync-status #:loaded-source #:scan-system #:condition-tree))
@@ -70,22 +77,10 @@ unknown value, so nothing inside it is checked.")
 (defvar *holes*)
 (defvar *hole-counter*)
 
-(defun lexenv-locals (env)
-  (let ((vars '()))
-    (when env
-      (dolist (entry (sb-c::lexenv-vars env))
-        (let ((name (car entry)) (thing (cdr entry)))
-          (when (and (symbolp name) (symbol-package name)
-                     (typep thing 'sb-c::lambda-var)
-                     (not (assoc name vars)))
-            (push (cons name (or (ignore-errors (sb-kernel:type-specifier (sb-c::leaf-type thing))) t))
-                  vars)))))
-    (nreverse vars)))
-
 (defmacro %hole (id &environment env)
   (let ((h (gethash id *holes*)))
     (cond (h (setf (hole-found h) t
-                   (hole-locals h) (lexenv-locals env))
+                   (hole-locals h) (local-variable-types env))
              `',(hole-marker h))
           (t nil))))
 
@@ -160,13 +155,7 @@ value without running it; T really evaluates it (as C-c C-c would); NIL is a rea
       (let ((feature (let ((*package* (find-package :keyword))
                            (*in-feature-expression* t))
                        (read stream t nil t))))
-        ;; FEATUREP warns "~S is no longer present in *FEATURES*" for SBCL's
-        ;; internal features (#+system-tlabs in SBCL's own sources, read for
-        ;; sync status).  Absent is the right answer; don't print it per read.
-        (if (eq (and (handler-bind ((warning #'muffle-warning))
-                       (sb-int:featurep feature))
-                     t)
-                (char= subchar #\+))
+        (if (eq (feature-expression-true-p feature) (char= subchar #\+))
             (read stream t nil t)
             (let ((*read-suppress* t)) (read stream t nil t) (values))))))
 
@@ -441,7 +430,7 @@ NIL too when named-readtables isn't loaded: we never load it ourselves."
                    (push (cdr form) (ctx-macros ctx))))
        ((defvar defparameter)
         (let ((n (second form)))
-          (unless (eq (sb-int:info :variable :kind n) :special)
+          (unless (eq (variable-kind n) :special)
             (pushnew n (ctx-specials ctx)))))
        (defconstant (unless (boundp (second form))
                       (push (list (second form) '(%opaque)) (ctx-consts ctx))))
@@ -452,7 +441,7 @@ NIL too when named-readtables isn't loaded: we never load it ourselves."
                   (when (consp spec)
                     (case (car spec)
                       (special (dolist (n (cdr spec))
-                                 (unless (eq (sb-int:info :variable :kind n) :special)
+                                 (unless (eq (variable-kind n) :special)
                                    (pushnew n (ctx-specials ctx)))))
                       ((ftype type optimize)
                        (push spec (ctx-declares ctx)))))))))))
@@ -556,9 +545,8 @@ NIL too when named-readtables isn't loaded: we never load it ourselves."
 
 (defun condition-message (c)
   (let ((s (handler-case
-               (let ((*print-right-margin* most-positive-fixnum)
-                     (sb-int:*print-condition-references* nil))
-                 (princ-to-string c))
+               (let ((*print-right-margin* most-positive-fixnum))
+                 (message-without-references c))
              (error () (format nil "~A" (type-of c))))))
     (setf s (replace-all (collapse s) " Use *BREAK-ON-SIGNALS* to intercept." ""))
     (loop for (scratch . real) in *scratch-names*
@@ -566,18 +554,9 @@ NIL too when named-readtables isn't loaded: we never load it ourselves."
                    s (replace-all s scratch real)))
     s))
 
-(defun context-path ()
-  (let ((ctx sb-c::*compiler-error-context*))
-    (cond ((sb-c::node-p ctx)
-           (values (reverse (sb-c::source-path-original-source (sb-c::node-source-path ctx))) nil))
-          ((sb-c::compiler-error-context-p ctx)
-           (values (reverse (sb-c::compiler-error-context-original-source-path ctx)) nil))
-          ((consp ctx) (values nil ctx))
-          (t (values nil nil)))))
-
 (defun locate (form map default)
   "Range (start . end) for the current compiler context, or DEFAULT."
-  (multiple-value-bind (path direct) (context-path)
+  (multiple-value-bind (path direct) (compiler-position)
     (cond (direct (or (gethash direct map) default))
           ((and path (>= (length path) (length *form-path*))
                 (equal (subseq path 0 (length *form-path*)) *form-path*))
@@ -594,7 +573,7 @@ NIL too when named-readtables isn't loaded: we never load it ourselves."
       (and (consp tree) (or (tree-contains-p (car tree) x) (tree-contains-p (cdr tree) x)))))
 
 (defun normalize-arg (a)
-  (if (typep a 'sb-kernel:ctype) (ignore-errors (sb-kernel:type-specifier a)) a))
+  (if (typep a 'type-object) (ignore-errors (unparse-type a)) a))
 
 (defun hole-of-condition (c)
   "If C is a type conflict caused by a hole's marker, return (values hole needed-type)."
@@ -686,7 +665,7 @@ condition names."
                  (lambda (c)
                    (when (and *report-notes* (not (typep c 'sb-ext:code-deletion-note))) (add :note c))
                    (muffle-warning c)))
-               (sb-c:compiler-error (lambda (c) (add :error c)))
+               (compiler-error (lambda (c) (add :error c)))
                (warning
                  (lambda (c)
                    (multiple-value-bind (h needed) (hole-of-condition c)
@@ -699,19 +678,12 @@ condition names."
                 (let ((*error-output* (make-broadcast-stream))
                       (*standard-output* (make-broadcast-stream))
                       (*package* (tl-scratch tl)))
-                  ;; Compiling a call to an undefined function records an "assumed type"
-                  ;; for it in the global info database.  Put those back afterwards.
-                  (let ((saved (loop for sym being the hash-keys of (symbols-in form)
-                                     when (and sym (not (fboundp sym)))
-                                       collect (cons sym (sb-int:info :function :assumed-type sym)))))
-                    (unwind-protect
-                         (with-compilation-unit (:override t)
-                           (compile nil wrapper))
-                      (loop for (sym . old) in saved
-                            unless (eq old (sb-int:info :function :assumed-type sym))
-                              do (if old
-                                     (setf (sb-int:info :function :assumed-type sym) old)
-                                     (sb-int:clear-info :function :assumed-type sym))))))
+                  (call-keeping-assumed-types
+                   (loop for sym being the hash-keys of (symbols-in form)
+                         when (and sym (not (fboundp sym))) collect sym)
+                   (lambda ()
+                     (with-compilation-unit (:override t)
+                       (compile nil wrapper)))))
               (error (e)
                 (push (list (car default) (cdr default) :error (collapse (princ-to-string e)) nil) diags)))))))
     (when (find :error diags :key #'third)
@@ -721,19 +693,18 @@ condition names."
 ;;;; Hole diagnostics
 
 (defun fun-return-ctype (name)
-  (let ((ft (ignore-errors (sb-int:global-ftype name))))
-    (when (typep ft 'sb-kernel:fun-type)
-      (ignore-errors (sb-kernel:single-value-type (sb-kernel:fun-type-returns ft))))))
+  (let ((ft (global-function-type name)))
+    (and ft (ignore-errors (first-value-type (function-type-result ft))))))
 
 (defun fallback-globals (needed target limit)
-  (let ((ntype (ignore-errors (sb-kernel:specifier-type needed)))
+  (let ((ntype (ignore-errors (ct needed)))
         (out '()))
     (when (and ntype (not (eq needed t)))
       (flet ((consider (s)
                (when (and (defined-function-p s) (not (member s out)))
                  (let ((rt (fun-return-ctype s)))
-                   (when (and rt (not (eq rt sb-kernel:*empty-type*))
-                              (sb-kernel:csubtypep rt ntype))
+                   (when (and rt (not (eq rt +nothing+))
+                              (subtype-p rt ntype))
                      (push s out))))))
         (do-symbols (s target)
           (when (eq (symbol-package s) target) (consider s)))
@@ -769,14 +740,14 @@ condition names."
                   (list :needed need :candidates (append locals globals) :source "slynk-typed-holes")))
           (let* ((needed (or (hole-needed h) t))
                  (need (string-downcase (prin1-to-string needed)))
-                 (ntype (ignore-errors (sb-kernel:specifier-type needed)))
+                 (ntype (ignore-errors (ct needed)))
                  (fits '()) (maybe '()))
             (dolist (l (hole-locals h))
-              (let ((lt (ignore-errors (sb-kernel:specifier-type (cdr l))))
+              (let ((lt (ignore-errors (ct (cdr l))))
                     (name (string-downcase (princ-to-string (car l)))))
                 (cond ((or (eq needed t) (null ntype)) (push name fits))
                       ((eq (cdr l) t) (push name maybe))
-                      ((and lt (sb-kernel:csubtypep lt ntype)) (push name fits)))))
+                      ((and lt (subtype-p lt ntype)) (push name fits)))))
             (let ((globals (mapcar (lambda (s) (format nil "(~(~A~) ...)" s))
                                    (fallback-globals needed (tl-target tl) 6))))
               (list (hole-start h) (hole-end h) :hole
@@ -830,10 +801,11 @@ checker expands them as the compile step does.  NIL if they don't compile."
         sbcl-diags))
 
 (defun type-check-tls (tls ctx map text hints &optional boundaries)
-  "Returns (values diagnostics hints signals) from slynk-types, positions in TEXT."
+  "Returns (values diagnostics hints signals problems) from slynk-types,
+positions in TEXT."
   (let ((check (types-function "CHECK-TOPLEVELS")))
     (when check
-      (multiple-value-bind (diags hs signals)
+      (multiple-value-bind (diags hs signals problems)
           (funcall check
                    (mapcar (lambda (tl) (list (tl-form tl) (tl-start tl) (tl-end tl) (tl-scratch tl)))
                            tls)
@@ -863,7 +835,31 @@ checker expands them as the compile step does.  NIL if they don't compile."
                                             (mapcar (lambda (r) (list (clean-scratch-names (first r)) (second r)))
                                                     rs))
                                           restarts))))
-                        signals))))))
+                        signals)
+                problems)))))
+
+(defun problem-messages (problems diags)
+  "What to tell the user of PROBLEMS, (start end name condition), errors inside
+the type checker: strings, forms with the same error together.
+Code that is wrong itself can trip it up too.  SBCL then has an error in DIAGS
+for that form, and that is all there is to say; nor is anything expected of
+forms with a #. in them, which aren't read as they will be."
+  (let ((by-message '()))
+    (loop for (start end name c) in problems
+          unless (and start
+                      (or (some (lambda (d) (and (eq (third d) :error) (overlapsp d (list start end)))) diags)
+                          (some (lambda (p) (and (<= start p) (< p end))) *read-evals*)))
+            do (let* ((message (format nil "~(~a~): ~a" (type-of c) (condition-message c)))
+                      (entry (or (assoc message by-message :test #'string=)
+                                 (first (push (list message) by-message)))))
+                 (when name (push (clean-scratch-names name) (cdr entry)))))
+    (loop for (message . names) in (reverse by-message)
+          for forms = (reverse names)
+          collect (format nil "~a~@[ (in ~{~a~^, ~}~]~@[ and ~d more~]~:[~;)~]"
+                          message
+                          (subseq forms 0 (min 3 (length forms)))
+                          (and (> (length forms) 3) (- (length forms) 3))
+                          forms))))
 
 ;;;; ------------------------------------------------------------------
 ;;;; Entry point
@@ -908,7 +904,7 @@ TYPES: :OFF, :CERTAIN, :RELAXED or :PEDANTIC for the type checker;
                   (if (and e (not clear-cache) (< (- now (car e)) *cache-ttl*)) (cdr e) (make-hash-table :test 'equal))))
            (new (make-hash-table :test 'equal))
            (diags '()) (compiled 0) (cached 0) (scratch '()) (ntls 0)
-           (type-hints '()) (signals '()) (unscanned '()) (type-ms nil))
+           (type-hints '()) (signals '()) (unscanned '()) (type-ms nil) (problems '()))
       (unwind-protect
            (multiple-value-bind (tls read-diags scratch-alist)
                (read-toplevel-forms text (guess-package package-name) map)
@@ -969,9 +965,11 @@ TYPES: :OFF, :CERTAIN, :RELAXED or :PEDANTIC for the type checker;
                ;; The type checker sees every form each time: what it says about
                ;; one depends on the others, so its results aren't cached.
                (let ((t1 (get-internal-real-time)))
-                 (multiple-value-bind (tdiags ths sigs)
+                 (multiple-value-bind (tdiags ths sigs probs)
                      (handler-case (type-check-tls tls ctx map text hints boundaries)
-                       (error () (values nil nil nil)))
+                       (error (c) (values nil nil nil (list (list nil nil nil c)))))
+                   ;; Before the checker's own diagnostics join SBCL's.
+                   (setf problems (problem-messages probs diags))
                    (when (types-function "CHECK-TOPLEVELS")
                      ;; (reveal-type x) is the checker's, not an undefined function.
                      (setf diags (remove-if (lambda (d)
@@ -1011,7 +1009,8 @@ TYPES: :OFF, :CERTAIN, :RELAXED or :PEDANTIC for the type checker;
                            (append (and type-ms (list :type-ms type-ms))
                                    (list :ms (round (* 1000 (- (get-internal-real-time) t0))
                                                     internal-time-units-per-second))))
-             (append (and signals (list :signals signals))
+             (append (and problems (list :problems problems))
+                     (and signals (list :signals signals))
                      (and unscanned (list :unscanned unscanned))
                      (and hints (list :hints type-hints)))))))
 
@@ -1112,9 +1111,10 @@ except for macros being expanded.  Later checks use the result."
                      (dolist (tl tls)
                        (push (list (tl-form tl) (tl-start tl) (tl-end tl) (tl-scratch tl)) items)))
                  (error (e) (push (cons (namestring file) (condition-message e)) skipped))))
-             (multiple-value-bind (functions signalling)
+             (multiple-value-bind (functions signalling problems)
                  (funcall scan (nreverse items) :opaque-macros *opaque-macros*)
                (list :files (length files) :functions functions :signalling signalling
+                     :problems problems
                      ;; files read only up to a problem, with the problem
                      :incomplete (nreverse skipped)
                      :ms (round (* 1000 (- (get-internal-real-time) t0)) internal-time-units-per-second))))
@@ -1148,9 +1148,9 @@ except for macros being expanded.  Later checks use the result."
         ((and (stringp a) (stringp b)) (string= a b))
         ((or (consp a) (consp b)) nil)
         ;; Backquote commas are structures holding forms.
-        ((and (typep a 'sb-impl::comma) (typep b 'sb-impl::comma))
-         (and (eql (sb-impl::comma-kind a) (sb-impl::comma-kind b))
-              (same-form-p (sb-impl::comma-expr a) (sb-impl::comma-expr b))))
+        ((and (comma-p a) (comma-p b))
+         (and (eql (comma-kind a) (comma-kind b))
+              (same-form-p (comma-expr a) (comma-expr b))))
         ((and (vectorp a) (vectorp b) (not (stringp a)) (not (stringp b)))
          (and (= (length a) (length b)) (every #'same-form-p a b)))
         (t (equalp a b))))
@@ -1199,15 +1199,15 @@ except for macros being expanded.  Later checks use the result."
      (:function (and (fboundp name) (not (and (symbolp name) (macro-function name)))))
      (:macro (and (symbolp name) (macro-function name) t))
      (:generic-function (and (fboundp name) (typep (fdefinition name) 'generic-function)))
-     (:variable (eq (sb-int:info :variable :kind name) :special))
-     (:constant (eq (sb-int:info :variable :kind name) :constant))
-     (:structure (or (and (sb-kernel:find-defstruct-description name nil) t)
+     (:variable (eq (variable-kind name) :special))
+     (:constant (eq (variable-kind name) :constant))
+     (:structure (or (structure-p name)
                      ;; (:type list) and (:type vector) structs leave no description,
                      ;; only their functions.
                      (let ((ctor (find-symbol (format nil "MAKE-~A" (symbol-name name)) (symbol-package name))))
                        (and ctor (fboundp ctor)))))
      ((:class :condition) (and (find-class name nil) t))
-     (:type (or (eq (sb-int:info :type :kind name) :defined) (find-class name nil)))
+     (:type (sb-ext:defined-type-name-p name))
      (:package (and (find-package name) t))
      (:method (and (fboundp name)
                    (typep (fdefinition name) 'generic-function)
@@ -1228,9 +1228,8 @@ except for macros being expanded.  Later checks use the result."
         (unless (string-equal (ll-string loaded) (ll-string here))
           (format nil "the loaded one takes ~A, this one takes ~A" (ll-string loaded) (ll-string here)))))
      (:structure
-      (unless (sb-kernel:find-defstruct-description name nil) (return-from shape-mismatch nil))
-      (let ((loaded (mapcar (lambda (d) (symbol-name (sb-kernel:dsd-name d)))
-                            (sb-kernel:dd-slots (sb-kernel:find-defstruct-description name))))
+      (unless (structure-p name) (return-from shape-mismatch nil))
+      (let ((loaded (mapcar #'symbol-name (structure-slots name)))
             (here (mapcar (lambda (sl) (symbol-name (if (consp sl) (car sl) sl)))
                           (remove-if #'stringp (cddr form)))))
         (unless (equal loaded here)
@@ -1492,7 +1491,7 @@ LOADED-DATE is the file date recorded when it was loaded; SNAP-NAME the
         (handle (slynk-fn "HANDLE-INDENTATION-CACHE-REQUEST"))
         (cached-packages (slynk-fn "CONNECTION-INDENTATION-CACHE-PACKAGES")))
     (when symbol-packages
-      (sb-int:encapsulate
+      (wrap-function
        symbol-packages 'slynk-flymake
        (lambda (fn symbol)
          (declare (ignore fn))
@@ -1502,13 +1501,13 @@ LOADED-DATE is the file date recorded when it was loaded; SNAP-NAME the
                                    (package-error () nil)))
                    collect p)))))
     (when (and need-full cached-packages)
-      (sb-int:encapsulate
+      (wrap-function
        need-full 'slynk-flymake
        (lambda (fn connection)
          (declare (ignore fn))
          (set-difference (real-packages) (funcall cached-packages connection)))))
     (when handle
-      (sb-int:encapsulate
+      (wrap-function
        handle 'slynk-flymake
        (lambda (fn connection request)
          (unless (and (consp request)

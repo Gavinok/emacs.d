@@ -61,6 +61,10 @@
   "Lisp side of the backend, loaded into the image on first use."
   :type 'file)
 
+(defconst sly-flymake-internals-file
+  (expand-file-name "slynk-internals.lisp" sly-flymake--dir)
+  "What the other Lisp files need from inside SBCL; loaded before them.")
+
 (defcustom sly-flymake-typed-holes-file nil
   "If non-nil, the slynk-typed-holes.lisp file to load as well.
 When it is loaded, holes use its ranking instead of the built-in one."
@@ -278,6 +282,7 @@ debugger: that covers errors, stack and heap exhaustion (any
              (cl:list :failed (cl:format cl:nil "slynk-flymake needs SBCL, but this Lisp is ~A"
                                          (cl:lisp-implementation-type)))
              (cl:progn
+               ,(sly-flymake--load-form sly-flymake-internals-file "SLYNK-INTERNALS")
                ,(sly-flymake--load-form sly-flymake-lisp-file "SLYNK-FLYMAKE")
                ,@(when holes
                    (list (sly-flymake--load-form holes "SLYNK-TYPED-HOLES")))
@@ -426,6 +431,16 @@ BASE is the buffer position of character 0 of the text that was checked."
           sly-flymake--last-error message)
     (force-mode-line-update)))
 
+(defun sly-flymake--note-problems (problems)
+  "Say that a check finished, but with PROBLEMS in the type checker itself.
+PROBLEMS is a list of strings, nil when all went well.  The buffer's code isn't
+to blame, so this is no diagnostic; but something may be missing from them."
+  (let ((message (and problems (string-join problems "\n"))))
+    (when (and message (not (equal message sly-flymake--last-error)))
+      ;; Once, not after every edit.
+      (flymake-log :warning "The type checker had a problem: %s" message))
+    (sly-flymake--set-state (and problems 'partial) message)))
+
 (defun sly-flymake--failure-diagnostic (message &optional pos)
   "An error diagnostic for MESSAGE on the line at POS (default: the first line)."
   (save-excursion
@@ -522,7 +537,7 @@ prompt changes the buffer but not the input that was checked."
                        (setq sly-flymake-last-stats
                              (append (plist-get result :stats)
                                      (list :emacs-ms (round (* 1000 (- (float-time) sent))))))
-                       (sly-flymake--set-state nil)
+                       (sly-flymake--note-problems (plist-get result :problems))
                        (flymake-log :debug "Check %d done %S" id sly-flymake-last-stats)
                        (funcall report-fn (sly-flymake--make-diagnostics buffer result base))
                        (sly-flymake--scan-libraries result)
@@ -615,9 +630,11 @@ QUIET, from Lisp, says nothing unless it fails."
            (message "Could not scan %s: %s" system (plist-get result :failed))
          (flymake-log :debug "Scanned %s: %S" system result)
          (unless quiet
-           (message "%s: %d of %d functions can signal something (%d files, %.1fs)"
+           (message "%s: %d of %d functions can signal something (%d files, %.1fs%s)"
                     system (plist-get result :signalling) (plist-get result :functions)
-                    (plist-get result :files) (/ (plist-get result :ms) 1000.0)))
+                    (plist-get result :files) (/ (plist-get result :ms) 1000.0)
+                    (if (zerop (or (plist-get result :problems) 0)) ""
+                      (format ", %d forms not checked" (plist-get result :problems)))))
          (when (buffer-live-p buffer)
            (with-current-buffer buffer
              (when (and (bound-and-true-p sly-flymake-mode) flymake-mode)
@@ -666,7 +683,9 @@ QUIET, from Lisp, says nothing unless it fails."
      (format "Last outcome:          %s"
              (pcase sly-flymake--state
                ('nil "ok") ('disconnected "not connected")
-               ('failed (format "failed: %s" sly-flymake--last-error))))
+               ('failed (format "failed: %s" sly-flymake--last-error))
+               ('partial (concat "INCOMPLETE, the type checker had a problem:\n    "
+                                 (string-replace "\n" "\n    " sly-flymake--last-error)))))
      (format "Last stats:            %S" sly-flymake-last-stats)
      (format "Lisp side file:        %s%s" sly-flymake-lisp-file
              (if (file-readable-p sly-flymake-lisp-file) "" "  (NOT READABLE)"))
@@ -741,6 +760,10 @@ Flymake disables the backend before calling it, so nothing else would say so."
      (propertize " SlyFly[!]" 'face 'error
                  'help-echo (concat "Last check failed: " sly-flymake--last-error
                                     "\nM-x sly-flymake-status for more")))
+    ('partial
+     (propertize " SlyFly[types!]" 'face 'warning
+                 'help-echo (concat "The type checker had a problem, so some types may be missing:\n"
+                                    sly-flymake--last-error)))
     (_ " SlyFly")))
 
 (defvar sly-flymake-mode-map
@@ -789,12 +812,13 @@ If nothing shows up, \\[sly-flymake-status] says why."
 ;;;; As a SLY contrib
 ;;
 ;; Add `sly-flymake' to `sly-contribs' (with this directory on `load-path'):
-;; each connection then loads slynk-flymake.lisp and slynk-types.lisp as
-;; Slynk modules, and Lisp buffers get `sly-flymake-mode'.
+;; each connection then loads slynk-internals.lisp, slynk-flymake.lisp and
+;; slynk-types.lisp as Slynk modules, and Lisp buffers get `sly-flymake-mode'.
 
 (defun sly-flymake--require-module ()
   "Load the Lisp side into this connection as a Slynk module, if it can."
-  (sly-cl-forms-require (delq nil (list sly-flymake-lisp-file sly-flymake-types-file))))
+  (sly-cl-forms-require (delq nil (list sly-flymake-internals-file sly-flymake-lisp-file
+                                    sly-flymake-types-file))))
 
 (defvar sly-flymake--path)
 

@@ -3,4 +3,5 @@
 ;;;; (see sly-cl-forms-require).  SBCL only.
 (asdf:defsystem "slynk-types"
   :description "Type checker used by sly-flymake.el, for SLY."
+  :depends-on ("slynk-internals")
   :components ((:file "slynk-types")))
