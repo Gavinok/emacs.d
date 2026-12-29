@@ -65,6 +65,10 @@
   (expand-file-name "slynk-internals.lisp" sly-flymake--dir)
   "What the other Lisp files need from inside SBCL; loaded before them.")
 
+(defconst sly-flymake-conditions-file
+  (expand-file-name "slynk-conditions.lisp" sly-flymake--dir)
+  "The part of the type checker about conditions; loaded before the rest of it.")
+
 (defcustom sly-flymake-typed-holes-file nil
   "If non-nil, the slynk-typed-holes.lisp file to load as well.
 When it is loaded, holes use its ranking instead of the built-in one."
@@ -165,14 +169,17 @@ every time instead."
 
 (defvar-local sly-flymake-hints-function nil
   "When non-nil, each check also asks for type hints and calls this with
-the buffer and a list of hints, in buffer positions: (POS KIND LABEL),
-(POS :narrow TYPE VARIABLE), or (START END :type LABEL) for the type of
-the form there.  Set by
-`sly-flymake-inlay-hints-mode'.")
+the buffer and a list of hints.  A hint is a property list: :kind, :label
+\(the text) and a buffer position :at, plus :var for a :narrow, :declared
+for a :return, :arguments and :result for a :signature.  The :type of a
+form has :start and :end instead of :at, and a :reason when it is unknown.
+Set by `sly-flymake-inlay-hints-mode'.")
 
 (defvar-local sly-flymake--signal-sites nil
-  "From the last check: (START END KIND CONDITIONS MESSAGE RANKS RESTARTS) for each
-form that lets conditions out of its function, in buffer positions.")
+  "From the last check, each form that lets conditions out of its function.
+A property list: :start and :end, buffer positions; :kind, :boundary or
+:call; :message; and :conditions, each with a :name, a :rank (lower than
+its supertypes') and :restarts, a list of (NAME ARGUMENTS-NEEDED).")
 (defvar-local sly-flymake--signals-tick nil
   "`buffer-chars-modified-tick' when `sly-flymake--signal-sites' arrived.")
 
@@ -265,10 +272,11 @@ that marks a request in flight can always clear the mark."
 ;; The Lisp side goes over the connection as text, so the Lisp needn't see
 ;; Emacs's files.  It is sent once per connection (and again after a failed
 ;; request), since it is tens of kilobytes.
-(defun sly-flymake--load-form (file package)
+(defun sly-flymake--load-form (file package &rest after)
   "A form that loads FILE into the Lisp unless PACKAGE (a string) exists.
-See `sly-cl-forms-load-form'; the fasl goes to `sly-flymake-fasl-directory'."
-  (sly-cl-forms-load-form file package (sly-flymake--connection) sly-flymake-fasl-directory))
+See `sly-cl-forms-load-form', also for AFTER; the fasl goes to
+`sly-flymake-fasl-directory'."
+  (sly-cl-forms-load-form file package (sly-flymake--connection) sly-flymake-fasl-directory after))
 
 (defun sly-flymake--remote-call (function &rest args)
   "Return a form that loads the Lisp side if needed, then calls FUNCTION.
@@ -287,7 +295,9 @@ debugger: that covers errors, stack and heap exhaustion (any
                ,@(when holes
                    (list (sly-flymake--load-form holes "SLYNK-TYPED-HOLES")))
                ,@(when sly-flymake-types-file
-                   (list (sly-flymake--load-form sly-flymake-types-file "SLYNK-TYPES")))
+                   (list (sly-flymake--load-form sly-flymake-conditions-file "SLYNK-CONDITIONS")
+                         (sly-flymake--load-form sly-flymake-types-file "SLYNK-TYPES"
+                                                 sly-flymake-conditions-file)))
                (cl:funcall (cl:or (cl:find-symbol ,function "SLYNK-FLYMAKE")
                                   (cl:error "SLYNK-FLYMAKE has no function ~A; is ~A out of date?"
                                             ,function ,(file-name-nondirectory sly-flymake-lisp-file)))
@@ -355,13 +365,27 @@ debugger: that covers errors, stack and heap exhaustion (any
     (:signal-note 'sly-flymake-signal-note)
     (_ :warning)))
 
+(defun sly-flymake--spans-p (plist)
+  "Does PLIST, from the Lisp, say where it is with a :start and an :end?"
+  (and (integerp (plist-get plist :start)) (integerp (plist-get plist :end))))
+
+(defun sly-flymake--signals (result)
+  "RESULT's signal sites; what isn't one is left out."
+  (cl-remove-if-not (lambda (s) (and (sly-flymake--spans-p s) (stringp (plist-get s :message))))
+                    (plist-get result :signals)))
+
+(defun sly-flymake--names (conditions)
+  (mapcar (lambda (c) (plist-get c :name)) conditions))
+
 (defun sly-flymake--signal-diagnostics (result)
   "What `sly-flymake-signals' wants reported of RESULT, as plain diagnostics."
-  (cl-loop for (start end kind conditions message) in (plist-get result :signals)
-           when (or (eq sly-flymake-signals 'calls)
-                    (and sly-flymake-signals (eq kind :boundary)))
-           collect (list start end (if (eq kind :boundary) :signal-warning :signal-note)
-                         message (list :conditions conditions))))
+  (cl-loop for site in (sly-flymake--signals result)
+           for boundary = (eq (plist-get site :kind) :boundary)
+           when (or (eq sly-flymake-signals 'calls) (and sly-flymake-signals boundary))
+           collect (list (plist-get site :start) (plist-get site :end)
+                         (if boundary :signal-warning :signal-note)
+                         (plist-get site :message)
+                         (list :conditions (sly-flymake--names (plist-get site :conditions))))))
 
 (defun sly-flymake--make-diagnostics (buffer result &optional base)
   "Make Flymake diagnostics in BUFFER from RESULT.
@@ -385,22 +409,22 @@ BASE is the buffer position of character 0 of the text that was checked."
                                                message data))))
                 diags)))))
 
+(defun sly-flymake--absolute (plist base max)
+  "PLIST with buffer positions, at most MAX, instead of offsets from BASE."
+  (let ((plist (copy-sequence plist)))
+    (dolist (key '(:at :start :end) plist)
+      (when-let* ((offset (plist-get plist key)))
+        (setq plist (plist-put plist key (min max (+ base offset))))))))
+
 (defun sly-flymake--absolute-hints (result base)
-  "RESULT's hints with buffer positions instead of offsets from BASE."
+  "RESULT's hints with buffer positions instead of offsets from BASE.
+What isn't a hint, say from an older Lisp side, is left out."
   (let ((base (or base 1)) (max (1+ (buffer-size))))
-    (delq nil
-          (mapcar (lambda (h)
-                    (pcase h
-                      ;; LABEL, then why the type is unknown when it is
-                      (`(,start ,end :type ,label . ,more)
-                       (and (integerp start) (integerp end) (stringp label)
-                            (cl-every #'stringp more)
-                            (cl-list* (min max (+ base start)) (min max (+ base end)) :type label more)))
-                      (`(,pos ,kind ,label . ,more)
-                       (and (integerp pos) (stringp label)
-                            (cl-every #'stringp more)
-                            (cl-list* (min max (+ base pos)) kind label more)))))
-                  (plist-get result :hints)))))
+    (cl-loop for h in (plist-get result :hints)
+             when (and (stringp (plist-get h :label))
+                       (if (eq (plist-get h :kind) :type) (sly-flymake--spans-p h)
+                         (integerp (plist-get h :at))))
+             collect (sly-flymake--absolute h base max))))
 
 ;;;; State of each buffer's checks
 
@@ -543,8 +567,8 @@ prompt changes the buffer but not the input that was checked."
                        (sly-flymake--scan-libraries result)
                        (when (sly-flymake--text-unchanged-p text base)
                          (setq sly-flymake--signal-sites
-                               (mapcar (lambda (s) `(,(+ base (nth 0 s)) ,(+ base (nth 1 s)) ,@(nthcdr 2 s)))
-                                       (plist-get result :signals))
+                               (mapcar (lambda (s) (sly-flymake--absolute s base (1+ (buffer-size))))
+                                       (sly-flymake--signals result))
                                sly-flymake--signals-tick (buffer-chars-modified-tick)))
                        (when (and sly-flymake-hints-function (plist-member result :hints)
                                   ;; Edited meanwhile: these positions are off, and
@@ -812,12 +836,14 @@ If nothing shows up, \\[sly-flymake-status] says why."
 ;;;; As a SLY contrib
 ;;
 ;; Add `sly-flymake' to `sly-contribs' (with this directory on `load-path'):
-;; each connection then loads slynk-internals.lisp, slynk-flymake.lisp and
-;; slynk-types.lisp as Slynk modules, and Lisp buffers get `sly-flymake-mode'.
+;; each connection then loads slynk-internals.lisp, slynk-flymake.lisp,
+;; slynk-conditions.lisp and slynk-types.lisp as Slynk modules, and Lisp
+;; buffers get `sly-flymake-mode'.
 
 (defun sly-flymake--require-module ()
   "Load the Lisp side into this connection as a Slynk module, if it can."
   (sly-cl-forms-require (delq nil (list sly-flymake-internals-file sly-flymake-lisp-file
+                                    (and sly-flymake-types-file sly-flymake-conditions-file)
                                     sly-flymake-types-file))))
 
 (defvar sly-flymake--path)

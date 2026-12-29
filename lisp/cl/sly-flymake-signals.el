@@ -54,30 +54,30 @@
 RESTARTS), RESTARTS an alist of condition -> list of (restart arguments-needed).
 With BEG = END, that is the smallest form around it that lets something out;
 otherwise everything inside the region.  Nil if nothing known does."
-  (let* ((sites (sly-flymake-signals--current))
-         (found (if (= beg end)
-                    (let ((around (cl-remove-if-not
-                                   (lambda (s) (and (<= (nth 0 s) beg) (< beg (nth 1 s)))) sites)))
-                      (and around
-                           (list (car (sort around (lambda (a b) (< (- (nth 1 a) (nth 0 a))
-                                                                    (- (nth 1 b) (nth 0 b)))))))))
-                  (cl-remove-if-not (lambda (s) (and (<= beg (nth 0 s)) (<= (nth 1 s) end))) sites))))
-    (when found
-      (let (ranked)
-        (dolist (s found)
-          (cl-loop for name in (nth 3 s) for rank in (nth 5 s)
-                   do (cl-pushnew (cons rank name) ranked :test #'equal)))
-        ;; The Lisp ranks a condition before its supertypes, the order in
-        ;; which HANDLER-CASE needs its clauses.
-        (list (if (= beg end) (nth 0 (car found)) beg)
-              (if (= beg end) (nth 1 (car found)) end)
+  (cl-flet ((start (site) (plist-get site :start))
+            (end (site) (plist-get site :end)))
+    (let* ((sites (sly-flymake-signals--current))
+           (found (if (= beg end)
+                      (let ((around (cl-remove-if-not
+                                     (lambda (s) (and (<= (start s) beg) (< beg (end s)))) sites)))
+                        (and around
+                             (list (car (sort around (lambda (a b) (< (- (end a) (start a))
+                                                                      (- (end b) (start b)))))))))
+                    (cl-remove-if-not (lambda (s) (and (<= beg (start s)) (<= (end s) end))) sites)))
+           ranked restarts)
+      (when found
+        (dolist (c (cl-loop for s in found append (plist-get s :conditions)))
+          (let ((name (plist-get c :name)))
+            (cl-pushnew (cons (plist-get c :rank) name) ranked :test #'equal)
+            (setf (alist-get name restarts nil nil #'equal)
+                  (seq-union (alist-get name restarts nil nil #'equal) (plist-get c :restarts)))))
+        (list (if (= beg end) (start (car found)) beg)
+              (if (= beg end) (end (car found)) end)
+              ;; The Lisp ranks a condition before its supertypes, the order in
+              ;; which HANDLER-CASE needs its clauses.
               (mapcar #'cdr (sort ranked (lambda (a b) (< (car a) (car b)))))
-              (delete-dups (mapcar (lambda (s) (nth 4 s)) found))
-              (let (all)
-                (dolist (s found all)
-                  (cl-loop for name in (nth 3 s) for restarts in (nth 6 s)
-                           do (setf (alist-get name all nil nil #'equal)
-                                    (seq-union (alist-get name all nil nil #'equal) restarts))))))))))
+              (delete-dups (mapcar (lambda (s) (plist-get s :message)) found))
+              restarts)))))
 
 (defun sly-flymake-signals--bounds ()
   "The region without the blank space around it, or point twice."
@@ -248,19 +248,28 @@ restart isn't there, since not every way to signal it need offer one."
 (defun sly-flymake-signals--operators (beg end)
   "Names of the functions called by the sites between BEG and END."
   (delete-dups
-   (cl-loop for (b e) in sly-flymake--signal-sites
+   (cl-loop for site in sly-flymake--signal-sites
+            for b = (plist-get site :start) for e = (plist-get site :end)
             when (<= beg b e end)
             collect (save-excursion (goto-char b)
                                     (skip-chars-forward "(")
                                     (buffer-substring-no-properties
                                      (point) (progn (skip-chars-forward "^ \t\n()") (point)))))))
 
+;; A tree of conditions, from the Lisp: property lists with a :name, its :depth,
+;; :lastp when no sibling follows, :library, :parent, :documentation and
+;; :specificity, every parent followed by its children.
+
+(defun sly-flymake-signals--find (name tree)
+  (cl-find name tree :key (lambda (c) (plist-get c :name)) :test #'equal))
+
 (defun sly-flymake-signals--branches (tree)
   "Alist of each name in TREE -> the lines drawn before it."
   (let (more)                           ; per depth: does a sibling follow?
-    (cl-loop for (name depth lastp) in tree
+    (cl-loop for c in tree
+             for depth = (plist-get c :depth) for lastp = (plist-get c :lastp)
              do (setq more (append (take depth more) (list (not lastp))))
-             collect (cons name
+             collect (cons (plist-get c :name)
                            (if (zerop depth) ""
                              (concat (mapconcat (lambda (m) (if m "│  " "   "))
                                                 (take (1- depth) (cdr more)) "")
@@ -269,7 +278,7 @@ restart isn't there, since not every way to signal it need offer one."
 (defun sly-flymake-signals--table (tree)
   "A completion table of TREE's names that shows it as a tree, by library."
   (let ((branches (sly-flymake-signals--branches tree))
-        (names (mapcar #'car tree)))
+        (names (sly-flymake--names tree)))
     (lambda (string predicate action)
       (if (eq action 'metadata)
           `(metadata
@@ -278,12 +287,13 @@ restart isn't there, since not every way to signal it need offer one."
             (display-sort-function . identity)
             (cycle-sort-function . identity)
             (group-function
-             . ,(lambda (name transform) (if transform name (nth 3 (assoc name tree)))))
+             . ,(lambda (name transform) (if transform name (plist-get (sly-flymake-signals--find name tree) :library))))
             (affixation-function
              . ,(lambda (candidates)
                   (mapcar
                    (lambda (name)
-                     (pcase-let ((`(,_ ,_ ,_ ,_ ,parent ,doc) (assoc name tree)))
+                     (let* ((c (sly-flymake-signals--find name tree))
+                            (parent (plist-get c :parent)) (doc (plist-get c :documentation)))
                        (list name
                              (propertize (or (cdr (assoc name branches)) "") 'face 'shadow)
                              ;; The parent too: narrowing may hide its line.
@@ -301,7 +311,7 @@ restart isn't there, since not every way to signal it need offer one."
                   (completing-read-multiple "Handle (commas between several): "
                                             (sly-flymake-signals--table tree)
                                             nil t nil 'sly-flymake-signals-history)))
-         (specificity (lambda (name) (nth 6 (assoc name tree)))))
+         (specificity (lambda (name) (plist-get (sly-flymake-signals--find name tree) :specificity))))
     (or (sort (delete "" chosen)
               (lambda (a b) (> (funcall specificity a) (funcall specificity b))))
         (user-error "Nothing chosen"))))
@@ -326,7 +336,7 @@ holding only those.  It doesn't ask when there is only one."
                 ((buffer-live-p buffer)
                  (with-current-buffer buffer
                    (let ((chosen (if (cdr tree) (sly-flymake-signals--read tree)
-                                   (list (caar tree)))))
+                                   (sly-flymake--names tree))))
                      (unless (eql tick (buffer-chars-modified-tick))
                        (user-error "Edited since; try again"))
                      (funcall function (list beg end chosen))

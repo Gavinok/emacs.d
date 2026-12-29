@@ -555,5 +555,11 @@
       (should (equal (mapcar (lambda (x) (plist-get x :name)) (plist-get (nth 4 r) :results))
                      '("DEMO::T-ADD"))))))
 
+(ert-deftest sly-flymake-test-affected-loc-file-translates-without-buffer ()
+  (cl-letf (((symbol-function 'sly-flymake--emacs-filename) (lambda (f) (concat "/emacs" f))))
+    (should (equal (sly-affected-tests--loc-file '(:file "/x.lisp")) "/emacs/x.lisp"))
+    (should (equal (sly-affected-tests--loc-file '(:file "/x.lisp" :buffer "x.lisp")) "/x.lisp"))
+    (should-not (sly-affected-tests--loc-file '(:position 1)))))
+
 (provide 'sly-affected-tests-test)
 ;;; sly-affected-tests-test.el ends here

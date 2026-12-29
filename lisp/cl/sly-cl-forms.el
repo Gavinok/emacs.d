@@ -124,7 +124,7 @@ arrive while the first is loading the file it was told not to send again."
 (defun sly-cl-forms--sly-connection-p (conn)
   (and conn (memq conn (bound-and-true-p sly-net-processes))))
 
-(defun sly-cl-forms-load-form (file package conn fasl-dir)
+(defun sly-cl-forms-load-form (file package conn fasl-dir &optional after)
   "A form that loads FILE into the Lisp unless PACKAGE (a string) exists.
 FILE's text is sent, so the Lisp needn't see Emacs's files.  It goes once
 per connection CONN, since it is tens of kilobytes; when CONN already got
@@ -133,7 +133,9 @@ it, the form only waits for a load still in progress.  Return nil when
 Lisp isn't SBCL.
 With FASL-DIR (a directory as the Lisp sees it, or t for the Lisp's
 ~/.cache/sly-flymake/) the Lisp compiles it once to a fasl there, named by
-a hash of the text, and loads the text as source if that fails."
+a hash of the text, and loads the text as source if that fails.
+AFTER lists the files whose macros and structures FILE's code uses: their
+text counts for the hash too, or a change there would leave an old fasl."
   (cond
    ((and (sly-cl-forms--sly-connection-p conn)
          (or (member package (sly-lisp-modules conn))
@@ -146,13 +148,15 @@ a hash of the text, and loads the text as source if that fails."
    (t
     (when conn (process-put conn 'sly-cl-forms-sent
                             (cons package (process-get conn 'sly-cl-forms-sent))))
-    (let* ((text (with-temp-buffer (insert-file-contents file) (buffer-string)))
-           (name (format "%s-%s-" (file-name-base file)
-                         (substring (secure-hash 'sha1 text) 0 12))))
-      (sly-cl-forms-call sly-cl-forms--loader package text name
-                         (cond ((stringp fasl-dir) (file-name-as-directory fasl-dir))
-                               (fasl-dir 'cl:t)
-                               (t 'cl:nil)))))))
+    (cl-flet ((text-of (f) (with-temp-buffer (insert-file-contents f) (buffer-string))))
+      (let* ((text (text-of file))
+             (name (format "%s-%s-" (file-name-base file)
+                           (substring (secure-hash 'sha1 (concat text (mapconcat #'text-of after "")))
+                                      0 12))))
+        (sly-cl-forms-call sly-cl-forms--loader package text name
+                           (cond ((stringp fasl-dir) (file-name-as-directory fasl-dir))
+                                 (fasl-dir 'cl:t)
+                                 (t 'cl:nil))))))))
 
 (declare-function sly-eval "sly")
 (declare-function sly-connected-p "sly")

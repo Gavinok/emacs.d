@@ -58,11 +58,11 @@ table, stands in for the user."
 
 (defun sly-flymake-signals-test--signals (result)
   "Alist of the DEFUN's name -> its :signals hint, in the current buffer."
-  (cl-loop for (pos kind label) in (plist-get result :hints)
-           when (eq kind :signals)
-           collect (cons (save-excursion (goto-char (1+ pos)) (beginning-of-line)
+  (cl-loop for h in (plist-get result :hints)
+           when (eq (plist-get h :kind) :signals)
+           collect (cons (save-excursion (goto-char (1+ (plist-get h :at))) (beginning-of-line)
                                          (search-forward "defun ") (thing-at-point 'symbol t))
-                         label)))
+                         (plist-get h :label))))
 
 (defun sly-flymake-signals-test--of (name body)
   "What the function NAME, last in BODY, is said to signal, given the test's defs."
@@ -200,7 +200,8 @@ table, stands in for the user."
     (should-not (sly-flymake-signals--definition-p 12))
     ;; Nothing to wrap in it, so it says so rather than wrap it.
     (setq sly-flymake--signals-tick (buffer-chars-modified-tick)
-          sly-flymake--signal-sites '((12 23 :call ("error") "m" (5) (nil))))
+          sly-flymake--signal-sites '((:start 12 :end 23 :kind :call :message "m"
+                                       :conditions ((:name "error" :rank 5)))))
     (should-error (sly-flymake-signals--wrap-site 1 (point-max)) :type 'user-error)
     (should (equal 12 (car (sly-flymake-signals--wrap-site 14 14))))))
 
@@ -243,13 +244,13 @@ table, stands in for the user."
           (sly-flymake-inlay-hints-style 'signatures)
           (sly-flymake-hints-placement 'end-of-line)
           ;; In the order that needs care: :signals first.
-          (hints '((13 :signals "file-error +2") (13 :return "list"))))
+          (hints '((:kind :signals :at 13 :label "file-error +2") (:kind :return :at 13 :label "list"))))
       (sly-flymake-inlay-hints-mode 1)
       (sly-flymake-hints--receive (current-buffer) hints)
       (should (equal "(defun f (p) → list · signals file-error +2 1)"
                      (sly-flymake-hints--render-text)))
       ;; T is too vague to show, so there is nothing to separate.
-      (sly-flymake-hints--receive (current-buffer) '((13 :signals "file-error") (13 :return "t")))
+      (sly-flymake-hints--receive (current-buffer) '((:kind :signals :at 13 :label "file-error") (:kind :return :at 13 :label "t")))
       (should (equal "(defun f (p) signals file-error 1)" (sly-flymake-hints--render-text)))
       (let ((sly-flymake-hints-placement 'above))
         (sly-flymake-hints--receive (current-buffer) hints)
@@ -313,11 +314,11 @@ table, stands in for the user."
     (should-not (string-search "reader-error" (buffer-string)))))
 
 (defconst sly-flymake-signals-test--tree
-  '(("lib:bad" 0 t "lib" nil "Any trouble." 6)
-    ("lib:gone" 1 nil "lib" "lib:bad" nil 7)
-    ("lib:lost" 2 t "lib" "lib:gone" nil 8)
-    ("lib:late" 1 t "lib" "lib:bad" nil 7)
-    ("error" 0 t "Common Lisp" nil nil 5)))
+  '((:name "lib:bad" :depth 0 :lastp t :library "lib" :parent nil :documentation "Any trouble." :specificity 6)
+    (:name "lib:gone" :depth 1 :lastp nil :library "lib" :parent "lib:bad" :documentation nil :specificity 7)
+    (:name "lib:lost" :depth 2 :lastp t :library "lib" :parent "lib:gone" :documentation nil :specificity 8)
+    (:name "lib:late" :depth 1 :lastp t :library "lib" :parent "lib:bad" :documentation nil :specificity 7)
+    (:name "error" :depth 0 :lastp t :library "Common Lisp" :parent nil :documentation nil :specificity 5)))
 
 (ert-deftest sly-flymake-signals-test-table ()
   (let* ((table (sly-flymake-signals--table sly-flymake-signals-test--tree))
@@ -381,7 +382,8 @@ table, stands in for the user."
   (sly-flymake-signals-test--checked
       "(defun f (x) (error (case x (1 'file-error) (t 'program-error))))"
     (should (equal '("file-error" "program-error")
-                   (sort (copy-sequence (nth 3 (car (plist-get result :signals)))) #'string<))))
+                   (sort (copy-sequence (sly-flymake--names
+                                         (plist-get (car (plist-get result :signals)) :conditions))) #'string<))))
   (should (equal "program-error"
                  (sly-flymake-signals-test--of
                   "f" "(defun f (x) (multiple-value-bind (a) (list x) (b a)))"))))
@@ -428,7 +430,8 @@ table, stands in for the user."
                   ;; and nothing for the function that handles them.
                   (should (= 1 (length (plist-get after :signals))))
                   (should (equal '("tlib:http-failed" "error")
-                                 (nth 3 (car (plist-get after :signals))))))))))
+                                 (sly-flymake--names
+                                  (plist-get (car (plist-get after :signals)) :conditions)))))))))
       (delete-directory dir t))))
 
 (provide 'sly-flymake-signals-test)

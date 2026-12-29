@@ -218,19 +218,23 @@ VAR is the variable for :narrow; for :signals, non-nil after a result type."
 
 (defun sly-flymake-hints--arranged ()
   "The hints to draw, from `sly-flymake-hints--last', in drawing order.
-Above a DEFUN, one (POS :types LINE) stands for its result and arguments."
+Above a DEFUN, one of kind :types stands for its result and arguments."
   (let ((hints sly-flymake-hints--last))
     (when (and (eq sly-flymake-hints-placement 'above)
-               ;; An older Lisp side sends no arguments: keep the results then.
-               (cl-some (lambda (h) (and (eq (nth 1 h) :signature) (nth 4 h))) hints))
+               ;; Without a signature to stand for them, keep the results.
+               (cl-some (lambda (h) (and (eq (plist-get h :kind) :signature) (plist-get h :result)))
+                        hints))
       (setq hints (cl-loop for h in hints
-                           for (pos kind _ arguments result) = h
+                           for kind = (plist-get h :kind)
+                           for arguments = (plist-get h :arguments)
+                           for result = (plist-get h :result)
                            unless (eq kind :return) collect h
-                           when (and (eq kind :signature) result
+                           when (and (eq kind :signature) arguments result
                                      (not (sly-flymake-hints--says-nothing-p arguments result)))
-                           collect (list pos :types (sly-flymake-hints--types-line arguments result)))))
+                           collect (list :kind :types :at (plist-get h :at)
+                                         :label (sly-flymake-hints--types-line arguments result)))))
     ;; :signals last, when it is known which result types are shown.
-    (let ((signals-p (lambda (h) (eq (nth 1 h) :signals))))
+    (let ((signals-p (lambda (h) (eq (plist-get h :kind) :signals))))
       (append (cl-remove-if signals-p hints) (cl-remove-if-not signals-p hints)))))
 
 (defun sly-flymake-hints--vague-p (label)
@@ -304,26 +308,25 @@ one after it."
       (save-restriction
         (widen)
         (dolist (h (sly-flymake-hints--arranged))
-          (pcase h
-            (`(,pos ,kind ,label . ,more)
-             (when (and (memq kind kinds) (not (eq label :type))
-                        (<= (point-min) pos (point-max))
-                        (not (and (memq kind '(:bind :return :narrow))
-                                  (sly-flymake-hints--vague-p label)))
-                        ;; Above the DEFUN, a declared result would sit right
-                        ;; under the DECLAIM that already says it.
-                        (not (and (eq kind :return) (member "declared" more)
-                                  (eq sly-flymake-hints-placement 'above)))
-                        ;; One hint per kind and place.
-                        (not (gethash (list pos kind) seen)))
-               (puthash (list pos kind) t seen)
-               (sly-flymake-hints--make
-                pos kind label
-                (pcase kind
-                  (:narrow (car more))
-                  ;; On a line of its own, it follows nothing.
-                  (:signals (and (not (sly-flymake-hints--above-p kind))
-                                 (gethash (list pos :return) seen)))))))))))))
+          (let ((kind (plist-get h :kind)) (pos (plist-get h :at)) (label (plist-get h :label)))
+            (when (and (memq kind kinds)
+                       (<= (point-min) pos (point-max))
+                       (not (and (memq kind '(:bind :return :narrow))
+                                 (sly-flymake-hints--vague-p label)))
+                       ;; Above the DEFUN, a declared result would sit right
+                       ;; under the DECLAIM that already says it.
+                       (not (and (eq kind :return) (plist-get h :declared)
+                                 (eq sly-flymake-hints-placement 'above)))
+                       ;; One hint per kind and place.
+                       (not (gethash (list pos kind) seen)))
+              (puthash (list pos kind) t seen)
+              (sly-flymake-hints--make
+               pos kind label
+               (pcase kind
+                 (:narrow (plist-get h :var))
+                 ;; On a line of its own, it follows nothing.
+                 (:signals (and (not (sly-flymake-hints--above-p kind))
+                                (gethash (list pos :return) seen))))))))))))
 
 (defun sly-flymake-hints--receive (buffer hints)
   "Value of `sly-flymake-hints-function': HINTS arrived for BUFFER."
@@ -345,24 +348,25 @@ one after it."
 ;;;; Type at point
 
 (defun sly-flymake-hints--type-at (pos)
-  "The (START END LABEL REASON) of the smallest checked form around POS.
-REASON, when the type is unknown, says why; it may be nil.  Nil after an
-edit, until the next check says where the forms are now."
-  (let (best)
+  "The :type hint of the smallest checked form around POS.
+Nil after an edit, until the next check says where the forms are now."
+  (let (best size)
     (dolist (h (and (sly-flymake-hints--current-p) sly-flymake-hints--last) best)
-      (pcase h
-        (`(,start ,end :type ,label . ,more)
-         (when (and (<= start pos) (< pos end)
-                    (or (null best) (< (- end start) (- (cadr best) (car best)))))
-           (setq best (list start end label (car more)))))))))
+      (when (eq (plist-get h :kind) :type)
+        (let ((start (plist-get h :start)) (end (plist-get h :end)))
+          (when (and (<= start pos) (< pos end)
+                     (or (null best) (< (- end start) size)))
+            (setq best h size (- end start))))))))
 
 (defun sly-flymake-hints--unknown-text (reason)
   (if (and reason sly-flymake-hints-explain-unknown)
       (concat "type unknown: " reason)
     "type unknown"))
 
-(defun sly-flymake-hints--describe (entry)
-  (pcase-let ((`(,start ,end ,label ,reason) entry))
+(defun sly-flymake-hints--describe (hint)
+  "The echo area's text for HINT, of kind :type."
+  (let ((start (plist-get hint :start)) (end (plist-get hint :end))
+        (label (plist-get hint :label)))
     (let ((head (save-excursion
                   (save-restriction
                     (widen)            ; the form may start outside a narrowing
@@ -373,16 +377,16 @@ edit, until the next check says where the forms are now."
               (propertize head 'face 'font-lock-function-name-face)
               (if (< (+ start (length head)) end) "…" "")
               (if (sly-flymake-hints--ascii-p) "->" "→")
-              (if (equal label "dynamic") (sly-flymake-hints--unknown-text reason) label)))))
+              (if (equal label "dynamic") (sly-flymake-hints--unknown-text (plist-get hint :reason)) label)))))
 
 (defun sly-flymake-hints--eldoc (&rest _)
   "Eldoc function: the inferred type of the form around point."
   (when (and sly-flymake-hints-eldoc sly-flymake-hints--last)
     (let ((e (sly-flymake-hints--type-at (point))))
-      (when (and e (or (not (sly-flymake-hints--vague-p (nth 2 e)))
+      (when (and e (or (not (sly-flymake-hints--vague-p (plist-get e :label)))
                        ;; Unknown, and we can say what would make it known.
-                       (and sly-flymake-hints-explain-unknown (nth 3 e)
-                            (equal (nth 2 e) "dynamic"))))
+                       (and sly-flymake-hints-explain-unknown (plist-get e :reason)
+                            (equal (plist-get e :label) "dynamic"))))
         (sly-flymake-hints--describe e)))))
 
 (defun sly-flymake-type-at-point ()

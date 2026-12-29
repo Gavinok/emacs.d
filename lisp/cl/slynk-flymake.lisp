@@ -3,9 +3,10 @@
 ;;;; Prototype, SBCL only; its internals are used through slynk-internals.lisp.
 ;;;;
 ;;;; Entry point: (slynk-flymake:check-buffer TEXT PACKAGE-NAME &key buffer-id clear-cache hints)
-;;;; returns (:diagnostics ((start end severity message data) ...) :hints (...)
-;;;;          :signals ((start end kind conditions message ranks restarts) ...) :stats (...))
+;;;; returns (:diagnostics ((start end severity message data) ...) :hints (plist ...)
+;;;;          :signals (plist ...) :stats (...))
 ;;;; with 0-based character offsets into TEXT.  :hints is there only when asked for.
+;;;; For the plists see SLYNK-TYPES::HINT-ENTRY and SLYNK-CONDITIONS:SIGNAL-REPORTS.
 ;;;; :problems (string ...) is there when the type checker itself got an error, so
 ;;;; that what it didn't get to doesn't look clean.
 ;;;;
@@ -786,6 +787,12 @@ checker expands them as the compile step does.  NIL if they don't compile."
                  s (replace-all s scratch real)))
   s)
 
+(defun clean-names-in (tree)
+  "TREE, nested lists, with CLEAN-SCRATCH-NAMES done to every string."
+  (cond ((stringp tree) (clean-scratch-names tree))
+        ((consp tree) (cons (clean-names-in (car tree)) (clean-names-in (cdr tree))))
+        (t tree)))
+
 (defun overlapsp (a b)
   (and (< (first a) (second b)) (< (first b) (second a))))
 
@@ -820,22 +827,8 @@ positions in TEXT."
                           (list (first d) (second d) (third d) (clean-scratch-names (fourth d))
                                 (list :source "slynk-types")))
                         diags)
-                (mapcar (lambda (h)
-                          (if (eq (third h) :type)
-                              (list* (first h) (second h) :type
-                                     (mapcar #'clean-scratch-names (cdddr h)))
-                              (list* (first h) (second h) (clean-scratch-names (third h))
-                                     (mapcar #'clean-scratch-names (cdddr h)))))
-                        hs)
-                (mapcar (lambda (s)
-                          (destructuring-bind (start end kind conditions message ranks restarts) s
-                            (list start end kind (mapcar #'clean-scratch-names conditions)
-                                  (clean-scratch-names message) ranks
-                                  (mapcar (lambda (rs)
-                                            (mapcar (lambda (r) (list (clean-scratch-names (first r)) (second r)))
-                                                    rs))
-                                          restarts))))
-                        signals)
+                (clean-names-in hs)
+                (clean-names-in signals)
                 problems)))))
 
 (defun problem-messages (problems diags)
@@ -1073,7 +1066,7 @@ SCAN-SYSTEM hasn't done."
                 (pushnew system out :test #'equal)))))))))
 
 (defun condition-tree (names package-name operators)
-  "SLYNK-TYPES:CONDITION-TREE, for Emacs."
+  "SLYNK-CONDITIONS:CONDITION-TREE, for Emacs."
   (funcall (or (types-function "CONDITION-TREE")
                (error "The type checker, slynk-types, is not loaded"))
            names (guess-package package-name) operators))
