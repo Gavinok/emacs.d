@@ -481,6 +481,27 @@ Positions point at the argument, and SBCL's own type warnings aren't repeated."
       (should (= 1 (cl-count :signature hints :key #'cadr)))
       (should (cl-find-if (lambda (h) (eq (nth 2 h) :type)) hints)))))
 
+(ert-deftest sly-flymake-test-sbcl-type-unknown-reasons ()
+  "An unknown type comes with what to declare to make it known."
+  (sly-flymake-test--with-sbcl
+    (let* ((text (concat "(defun f (x) (car x))\n"
+                         "(defun g (p y) (if p y 1))\n"
+                         "(defun h (s) (f s))\n"
+                         "(defun k () (sly-flymake-test-no-such-fn))\n"))
+           (hints (plist-get (with-temp-buffer
+                               (setq sly-flymake-hints-function #'ignore)
+                               (sly-flymake-test--run-in-sbcl (sly-flymake--form text "CL-USER" nil)))
+                             :hints)))
+      (cl-flet ((reason (form)
+                  (let ((start (cl-search form text)))
+                    (nth 4 (cl-find-if (lambda (h) (and (eq (nth 2 h) :type) (eql (nth 0 h) start)))
+                                       hints)))))
+        (should (string-match-p "\\`car's result type depends on its arguments" (reason "(car x)")))
+        (should (string-match-p "\\`y has no declared type: add (declare (type … y))" (reason "(if p y 1)")))
+        (should (string-match-p "\\`f's result type is unknown: add (declaim (ftype" (reason "(f s)")))
+        (should (string-match-p "\\`sly-flymake-test-no-such-fn isn't defined in the image yet"
+                                (reason "(sly-flymake-test-no-such-fn)")))))))
+
 (ert-deftest sly-flymake-test-type-severities-and-hint-positions ()
   (should (eq (sly-flymake--type :type-error) 'sly-flymake-type-error))
   (let ((sly-flymake-type-warning-type :note))
@@ -492,9 +513,11 @@ Positions point at the argument, and SBCL's own type warnings aren't repeated."
   (with-temp-buffer
     (insert "abcdefghij")
     (should (equal (sly-flymake--absolute-hints
-                    '(:hints ((2 :return "fixnum") (1 4 :type "list") (99 :bind "x") (bad)))
+                    '(:hints ((2 :return "fixnum") (1 4 :type "list") (99 :bind "x")
+                              (0 2 :type "dynamic" "x has no declared type") (bad)))
                     3)
-                   '((5 :return "fixnum") (4 7 :type "list") (11 :bind "x"))))))
+                   '((5 :return "fixnum") (4 7 :type "list") (11 :bind "x")
+                     (3 5 :type "dynamic" "x has no declared type"))))))
 
 ;;; Inlay type hints (sly-flymake-hints)
 
@@ -505,7 +528,8 @@ Positions point at the argument, and SBCL's own type warnings aren't repeated."
   ;; As `sly-flymake--absolute-hints' gives them, for the text above.
   '((1 :signature "(declaim (ftype (function (t) fixnum) f))") (13 :return "fixnum")
     (24 :bind "fixnum") (39 :bind "dynamic") (67 :narrow "string" "s")
-    (16 72 :type "fixnum") (25 35 :type "fixnum") (56 67 :type "boolean")))
+    (16 72 :type "fixnum") (25 35 :type "fixnum") (56 67 :type "boolean")
+    (40 45 :type "dynamic" "g isn't defined in the image yet")))
 
 (defmacro sly-flymake-test--with-hints (style &rest body)
   (declare (indent 1))
@@ -589,7 +613,15 @@ with it; in-body hints stay inline."
     (goto-char 60)                      ; inside (stringp s)
     (should (string-match-p "→ boolean\\'" (sly-flymake-hints--eldoc)))
     (goto-char 1)
-    (should-not (sly-flymake-hints--eldoc))))
+    (should-not (sly-flymake-hints--eldoc))
+    ;; An unknown type says why, so you know what to declare.
+    (goto-char 42)                      ; inside (g s)
+    (should (string-match-p "\\`(g s) → type unknown: g isn't defined in the image yet\\'"
+                            (substring-no-properties (sly-flymake-hints--eldoc))))
+    (let ((sly-flymake-hints-explain-unknown nil))
+      (should-not (sly-flymake-hints--eldoc))
+      (should (string-match-p "→ type unknown\\'"
+                              (sly-flymake-hints--describe (sly-flymake-hints--type-at 42)))))))
 
 (ert-deftest sly-flymake-test-hints-mode-on-and-off ()
   (sly-flymake-test--with-hints 'full

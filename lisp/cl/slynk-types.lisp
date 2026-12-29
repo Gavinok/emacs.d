@@ -53,22 +53,37 @@ DEFTYPE, a class the image doesn't have yet)."
 (defparameter +null+ (ct 'null))
 (defparameter +not-null+ (ct '(not null)))
 
-(defun dyn (&optional (ty +t+)) (cons :dyn ty))
+(defvar *dyn-reasons* (make-hash-table :test 'eq :weakness :key :synchronized t)
+  "(:DYN . TYPE) -> why the checker knows no more than TYPE: a sentence that
+says what to declare, for the type at point when it says 'type unknown'.")
+
+(defun dyn (&optional (ty +t+) reason)
+  "An unknown value known to be of type TY. REASON says why it isn't known."
+  (let ((d (cons :dyn ty)))
+    (when reason (setf (gethash d *dyn-reasons*) reason))
+    d))
 (defun dyn-p (ty) (consp ty))
 (defun base (ty) (if (dyn-p ty) (cdr ty) ty))
+(defun dyn-reason (ty) (and (dyn-p ty) (values (gethash ty *dyn-reasons*))))
+(defun unknown-p (ty) (and (dyn-p ty) (eq (base ty) +t+)))
+
+(defun because (fmt &rest args)
+  "A reason for DYN, names in lower case."
+  (let ((*print-case* :downcase)) (apply #'format nil fmt args)))
 
 (defun join (a b)
   (cond ((null a) b) ((null b) a)
-        ((or (dyn-p a) (dyn-p b)) (dyn (sb-kernel:type-union (base a) (base b))))
+        ((or (dyn-p a) (dyn-p b))
+         (dyn (sb-kernel:type-union (base a) (base b)) (or (dyn-reason a) (dyn-reason b))))
         (t (sb-kernel:type-union a b))))
 
 (defun meet (a b)
   (let ((m (sb-kernel:type-intersection (base a) (base b))))
-    (if (or (dyn-p a) (dyn-p b)) (dyn m) m)))
+    (if (or (dyn-p a) (dyn-p b)) (dyn m (or (dyn-reason a) (dyn-reason b))) m)))
 
 (defun minus (a b)
   (let ((m (sb-kernel:type-intersection (base a) (sb-kernel:type-negation (base b)))))
-    (if (dyn-p a) (dyn m) m)))
+    (if (dyn-p a) (dyn m (dyn-reason a)) m)))
 
 (defun same-type-p (a b)
   (and (eq (dyn-p a) (dyn-p b)) (sb-kernel:type= (base a) (base b))))
@@ -272,6 +287,15 @@ check happens inside), so read the structure description instead."
 
 (defun lookup (var env) (cdr (assoc var env)))
 
+(defun untyped (var)
+  "The type of parameter VAR with no declaration."
+  (dyn +t+ (because "~a has no declared type: add (declare (type … ~a))" var var)))
+
+(defun assigned (var)
+  "The type of a variable that the body assigns, with no declaration."
+  (dyn +t+ (because "~a is assigned with SETQ, so its type isn't followed: add (declare (type … ~a))"
+                    var var)))
+
 (defun var-type (var env)
   (let ((b (lookup var env)))
     (cond (b (car b))
@@ -283,8 +307,12 @@ check happens inside), so read the structure description instead."
           ;; special variable: its global declaim, read from the image
           ((eq (sb-int:info :variable :where-from var) :declared)
            (let ((ty (sb-int:info :variable :type var)))
-             (if (sb-kernel:contains-unknown-type-p ty) (dyn) ty)))
-          (t (dyn)))))
+             (if (sb-kernel:contains-unknown-type-p ty)
+                 (dyn +t+ (because "the type declared for ~a isn't defined yet" var))
+                 ty)))
+          ((eq (sb-int:info :variable :kind var) :special)
+           (dyn +t+ (because "~a has no declared type: add (declaim (type … ~a))" var var)))
+          (t (dyn +t+ (because "~a isn't a variable the checker knows" var))))))
 
 (defun declared-var-type (var env)
   "The type a variable is declared to hold, for checking assignments."
@@ -299,7 +327,7 @@ check happens inside), so read the structure description instead."
   "A static T (from (DECLARE (TYPE T X)), a T specializer, an FTYPE of T)
 usually means 'not checked' in CL, so outside :PEDANTIC it is DYNAMIC."
   (when (and (eq type +t+) (not (eq *strict* :pedantic)))
-    (setf type (dyn)))
+    (setf type (dyn +t+ (because "~a has type T, which means not checked: declare a narrower type, or use pedantic strictness" var))))
   (acons var (cons type declared) env))
 
 (defvar *user-conses* (make-hash-table :test 'eq)
@@ -537,7 +565,8 @@ what it proved: after (unless x (return)), X is not NIL."
     ((symbolp form) (var-type form env))
     ((atom form) (sb-kernel:ctype-of form))
     ((not (symbolp (car form)))         ; ((lambda ...) ...)
-     (mapc (lambda (a) (walk a env)) (cdr form)) (dyn))
+     (mapc (lambda (a) (walk a env)) (cdr form))
+     (dyn +t+ "a call of a LAMBDA form isn't followed yet"))
     (t (let* ((user (user-form-p form))
               (*user-call* user)
               (*context* (if user form *context*))
@@ -558,10 +587,10 @@ what it proved: after (unless x (return)), X is not NIL."
               (check-arg ity decl (format nil "the initial value of ~(~a~)" var)
                          (if (consp b) (or (and (consp init) init) b) b)))
             (when (and (consp b) (user-form-p b) (not decl))
-              (hint :bind b var (hint-type (if (member var mutated) (dyn) ity))))
+              (hint :bind b var (hint-type (if (member var mutated) (assigned var) ity))))
             (setf new (bind new var
                             (cond (decl decl)
-                                  ((member var mutated) (dyn))
+                                  ((member var mutated) (assigned var))
                                   (t ity))
                             decl))
             (when (and (symbolp var) (null (symbol-package var))
@@ -626,28 +655,33 @@ what it proved: after (unless x (return)), X is not NIL."
          (declare (ignore d)) (walk-body body env))))
     ((macrolet symbol-macrolet)
      ;; would need these in *MACRO-ENV*; checked as unknown for now
-     (dyn))
+     (dyn +t+ (because "~a isn't followed yet" op)))
     ((unwind-protect multiple-value-prog1)
      (prog1 (walk (second form) env) (walk-body (cddr form) env)))
     ((catch throw multiple-value-call eval-when load-time-value progv)
-     (mapc (lambda (a) (walk a env)) (cddr form)) (dyn))
+     (mapc (lambda (a) (walk a env)) (cddr form))
+     (dyn +t+ (because "the checker doesn't follow the value of ~a" op)))
     (t
      (cond ((reveal-type-p op)
             (let ((ty (walk (second form) env)))
               (report :type-note form "~a is ~a" (short (second form)) (type-string ty))
               ty))
-           ((member op *opaque-macros*) (dyn))
+           ((member op *opaque-macros*)
+            (dyn +t+ (because "~a is an opaque macro, so it isn't expanded: wrap it in (the TYPE …)" op)))
            ((and (special-operator-p op) (string= (symbol-name op) "WITH-SOURCE-FORM"))
             ;; SBCL-only special form: its first argument is source, not code
             (walk-body (cddr form) env))
            ((and (special-operator-p op) (not (eq (symbol-package op) (find-package :cl))))
             ;; other implementation-only special forms (TRULY-THE, ...)
-            (dyn))
+            (dyn +t+ (because "~a is an SBCL special form the checker doesn't know" op)))
            ((special-operator-p op)
-            (mapc (lambda (a) (walk a env)) (cdr form)) (dyn))
+            (mapc (lambda (a) (walk a env)) (cdr form))
+            (dyn +t+ (because "the checker doesn't follow the value of ~a" op)))
            ((macro-function op *macro-env*)
             (let ((exp (handler-case (expand-1 form) (error () :failed))))
-              (if (eq exp :failed) (dyn) (walk exp env))))
+              (if (eq exp :failed)
+                  (dyn +t+ (because "~a signalled an error when expanded" op))
+                  (walk exp env))))
            (t (walk-call op form env))))))
 
 (defun reveal-type-p (op)
@@ -662,7 +696,7 @@ what it proved: after (unless x (return)), X is not NIL."
         (dolist (v (if (listp ll) ll '()))
           (let ((v (if (consp v) (if (consp (car v)) (cadar v) (car v)) v)))
             (unless (member v lambda-list-keywords)
-              (setf new (bind new v (or (cdr (assoc v decls)) (dyn))
+              (setf new (bind new v (or (cdr (assoc v decls)) (untyped v))
                               (cdr (assoc v decls)))))))
         (walk-body body new)))))
 
@@ -737,7 +771,8 @@ whether any of them allows other keys."
          (types (mapcar (lambda (a) (walk a env)) args)))
     (when *where* (pushnew name *callees* :test #'equal))
     (when (member name *local-fns* :test #'equal)
-      (return-from walk-call (dyn)))
+      (return-from walk-call
+        (dyn +t+ (because "~a is a local function, whose result isn't followed yet: wrap the call in (the TYPE …)" name))))
     (when (eq name 'make-instance)
       (return-from walk-call (check-make-instance args types)))
     (let ((sig (or (signature-of name)
@@ -748,9 +783,28 @@ whether any of them allows other keys."
         ((null sig)
          (when (and *report-undefined* (not (fboundp* name)) (not (equal name *where*)))
            (report :type-warning form "undefined function ~a" name))
-         (dyn))
+         (dyn +t+ (cond ((equal name *where*)
+                         (because "~a calls itself, and its own result type isn't known yet: add (declaim (ftype (function (…) TYPE) ~a))" name name))
+                        ((not (fboundp* name))
+                         (because "~a isn't defined in the image yet: load it, or add (declaim (ftype (function (…) TYPE) ~a))" name name))
+                        (t (because "SBCL has no type for ~a: add (declaim (ftype (function (…) TYPE) ~a))" name name)))))
         (t (check-call name sig args types form)
-           (refine-result name args types (sig-returns sig)))))))
+           (let ((result (refine-result name args types (sig-returns sig))))
+             (if (unknown-p result)
+                 (dyn +t+ (result-reason name sig))
+                 result)))))))
+
+(defun result-reason (name sig)
+  "Why a call of NAME, with signature SIG, has an unknown result."
+  (case (if (and (symbolp name) (eq (symbol-package name) (find-package :cl)))
+            :stdlib
+            (sig-source sig))
+    (:inferred (because "~a's result type is unknown: add (declaim (ftype (function (…) TYPE) ~a)), or declare what its result comes from" name name))
+    (:declared (because "the DECLAIM FTYPE for ~a gives its result as T" name))
+    (:clos (because "~a is a generic function, so its result type isn't known: wrap the call in (the TYPE …)" name))
+    (:defstruct (because "the slot that ~a reads has no :type" name))
+    ((:stdlib :image) (because "~a's result type depends on its arguments: wrap the call in (the TYPE …)" name))
+    (t (because "~a's result type is unknown" name))))
 
 (defun quoted-type (form)
   (and (consp form) (eq (car form) 'quote) (safe-ct (second form))))
@@ -839,7 +893,7 @@ checker needs so that everyday code reads right."
         (&allow-other-keys (setf (sig-allow-other-keys s) t))
         ((&aux &environment &whole) (setf mode :aux))
         (t (let* ((var (if (consp p) (if (consp (car p)) (cadar p) (car p)) p))
-                  (ty (or (cdr (assoc var decls)) (dyn))))
+                  (ty (or (cdr (assoc var decls)) (untyped var))))
              (ecase mode
                (:req (push ty (sig-required s)))
                (:opt (push ty (sig-optional s)))
@@ -882,7 +936,7 @@ unknown type: (declaim (ftype (function (string &key (:start fixnum)) t) f))."
     (dolist (p (if (listp ll) ll '()) e)
       (let ((v (if (consp p) (if (consp (car p)) (cadar p) (car p)) p)))
         (when (and (symbolp v) (not (member v lambda-list-keywords)))
-          (setf e (bind e v (or (cdr (assoc v decls)) (dyn)) (cdr (assoc v decls)))))))))
+          (setf e (bind e v (or (cdr (assoc v decls)) (untyped v)) (cdr (assoc v decls)))))))))
 
 (defun check-defun-1 (form)
   "Check one DEFUN form. Returns (values diagnostics signature-changed-p)."
@@ -957,7 +1011,7 @@ callee signature changed, until nothing changes (mypy's trigger loop)."
                                       (constantp (second spec)))
                                  (ct `(eql ,(eval (second spec)))))
                                 ((and (symbolp spec) (find-class spec nil) (safe-ct spec)))
-                                (t (dyn))))))))
+                                (t (dyn +t+ (because "~a's specializer ~a isn't a known class yet" var spec)))))))))
     (multiple-value-bind (decls body) (parse-declares rest)
       (let ((env (append (lambda-list-env (member-if (lambda (p) (member p '(&optional &rest &body &key)))
                                                      (if (listp ll) ll '()))
@@ -1134,7 +1188,10 @@ variable's name after the label for :NARROW, and
     (let ((r (and (consp form) (funcall range-fn form)))
           (*print-case* :downcase))
       (ecase kind
-        (:type (when r (list (car r) (cdr r) :type (hint-type (first data)))))
+        ;; (START END :type LABEL [REASON]): REASON says why a type is unknown
+        (:type (when r (list* (car r) (cdr r) :type (hint-type (first data))
+                              (let ((why (and (unknown-p (first data)) (dyn-reason (first data)))))
+                                (and why (list why))))))
         ;; after the variable's name in (VAR INIT)
         (:bind (when r
                  (let ((pos (first-token-end text (car r) (cdr r))))

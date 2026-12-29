@@ -330,9 +330,11 @@ BASE is the buffer position of character 0 of the text that was checked."
     (delq nil
           (mapcar (lambda (h)
                     (pcase h
-                      (`(,start ,end :type ,label)
-                       (and (integerp start) (integerp end)
-                            (list (min max (+ base start)) (min max (+ base end)) :type label)))
+                      ;; LABEL, then why the type is unknown when it is
+                      (`(,start ,end :type ,label . ,more)
+                       (and (integerp start) (integerp end) (stringp label)
+                            (cl-every #'stringp more)
+                            (cl-list* (min max (+ base start)) (min max (+ base end)) :type label more)))
                       (`(,pos ,kind ,label . ,more)
                        (and (integerp pos) (stringp label)
                             (cl-every #'stringp more)

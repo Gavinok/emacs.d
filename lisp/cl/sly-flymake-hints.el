@@ -133,6 +133,12 @@ Hints inside the body (LET variables, tests) stay where they are."
   "Show the type of the form at point in the echo area, with any style."
   :type 'boolean)
 
+(defcustom sly-flymake-hints-explain-unknown t
+  "Say why a type is unknown, and what to declare so it is known.
+With this on, the echo area also shows the type at point when it is
+unknown, as \"type unknown: x has no declared type: add (declare …)\"."
+  :type 'boolean)
+
 (defcustom sly-flymake-hints-max-length 40
   "Longer types are cut to this many characters, with an ellipsis."
   :type 'integer
@@ -280,18 +286,24 @@ one after it."
 ;;;; Type at point
 
 (defun sly-flymake-hints--type-at (pos)
-  "The (START END LABEL) of the smallest checked form around POS.
-Nil after an edit, until the next check says where the forms are now."
+  "The (START END LABEL REASON) of the smallest checked form around POS.
+REASON, when the type is unknown, says why; it may be nil.  Nil after an
+edit, until the next check says where the forms are now."
   (let (best)
     (dolist (h (and (sly-flymake-hints--current-p) sly-flymake-hints--last) best)
       (pcase h
-        (`(,start ,end :type ,label)
+        (`(,start ,end :type ,label . ,more)
          (when (and (<= start pos) (< pos end)
                     (or (null best) (< (- end start) (- (cadr best) (car best)))))
-           (setq best (list start end label))))))))
+           (setq best (list start end label (car more)))))))))
+
+(defun sly-flymake-hints--unknown-text (reason)
+  (if (and reason sly-flymake-hints-explain-unknown)
+      (concat "type unknown: " reason)
+    "type unknown"))
 
 (defun sly-flymake-hints--describe (entry)
-  (pcase-let ((`(,start ,end ,label) entry))
+  (pcase-let ((`(,start ,end ,label ,reason) entry))
     (let ((head (save-excursion
                   (save-restriction
                     (widen)            ; the form may start outside a narrowing
@@ -302,13 +314,16 @@ Nil after an edit, until the next check says where the forms are now."
               (propertize head 'face 'font-lock-function-name-face)
               (if (< (+ start (length head)) end) "…" "")
               (if (sly-flymake-hints--ascii-p) "->" "→")
-              (if (equal label "dynamic") "type unknown" label)))))
+              (if (equal label "dynamic") (sly-flymake-hints--unknown-text reason) label)))))
 
 (defun sly-flymake-hints--eldoc (&rest _)
   "Eldoc function: the inferred type of the form around point."
   (when (and sly-flymake-hints-eldoc sly-flymake-hints--last)
     (let ((e (sly-flymake-hints--type-at (point))))
-      (when (and e (not (sly-flymake-hints--vague-p (nth 2 e))))
+      (when (and e (or (not (sly-flymake-hints--vague-p (nth 2 e)))
+                       ;; Unknown, and we can say what would make it known.
+                       (and sly-flymake-hints-explain-unknown (nth 3 e)
+                            (equal (nth 2 e) "dynamic"))))
         (sly-flymake-hints--describe e)))))
 
 (defun sly-flymake-type-at-point ()
