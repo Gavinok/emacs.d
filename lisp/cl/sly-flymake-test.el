@@ -502,6 +502,25 @@ Positions point at the argument, and SBCL's own type warnings aren't repeated."
         (should (string-match-p "\\`sly-flymake-test-no-such-fn isn't defined in the image yet"
                                 (reason "(sly-flymake-test-no-such-fn)")))))))
 
+(ert-deftest sly-flymake-test-sbcl-check-prints-no-warnings ()
+  "Expanding macros to check types must not print their warnings at the REPL."
+  (sly-flymake-test--with-sbcl
+    (pcase-dolist (`(,text . ,reported)
+                   ;; #. isn't evaluated, so these keys all look the same.
+                   '(("(defun f (e) (case e ((#.+a+ #.+b+) 'r) (#.+c+ 's) (t 1)))" . nil)
+                     ;; A real duplicate is a diagnostic, and only that.
+                     ("(defun f (e) (case e ((1 1) 'r) (t 1)))" . t)))
+      (pcase-let ((`(,result ,printed)
+                   (with-temp-buffer
+                     (sly-flymake-test--run-in-sbcl
+                      (sly-flymake--form text "CL-USER" nil)
+                      "(cl:let* ((r nil) (s (cl:with-output-to-string (cl:*error-output*) (cl:setf r ~A)))) (cl:list r s))"))))
+        (should-not (string-match-p "Duplicate key" printed))
+        (should (eq reported
+                    (and (cl-find-if (lambda (d) (string-match-p "Duplicate key" (nth 3 d)))
+                                     (plist-get result :diagnostics))
+                         t)))))))
+
 (ert-deftest sly-flymake-test-type-severities-and-hint-positions ()
   (should (eq (sly-flymake--type :type-error) 'sly-flymake-type-error))
   (let ((sly-flymake-type-warning-type :note))

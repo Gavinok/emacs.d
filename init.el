@@ -1942,8 +1942,11 @@ project's own spago (the system one is too old)."
 ;;;; Lisp
 (use-package sly
   :ensure t
+  :bind (:map refactor-mouse-map
+	      ("M-RET" . refactor))
   :commands (sly sly-connect)
   :init
+  (require 'refactor)
   (setq sly-symbol-completion-mode nil
         sly-default-lisp 'roswell
         ros-config (expand-file-name (locate-user-emacs-file
@@ -1981,6 +1984,7 @@ project's own spago (the system one is too old)."
     ;; Warn about every value that may not fit, including one declared T.
     (setq sly-flymake-type-strictness 'pedantic)
     (require 'sly-flymake-hints)
+    (require 'sly-flymake-signals)
     (add-hook 'sly-flymake-mode-hook
               (lambda () (sly-flymake-inlay-hints-mode (if sly-flymake-mode 1 -1))))))
 ;; (use-package inf-lisp
@@ -2429,8 +2433,8 @@ found by text property.  Point may be in the code or on the label."
       (xref-go-back))))
 
 (use-package eglot
-  :bind (:map eglot-diagnostics-map
-	      ("M-RET" . eglot-code-actions))
+  :bind (:map refactor-mouse-map
+	      ("M-RET" . refactor))
   :commands (eglot eglot-ensure)
   :init
   ;; Ensure gopls will use inlayhints (IDK why I needed to do this manually)

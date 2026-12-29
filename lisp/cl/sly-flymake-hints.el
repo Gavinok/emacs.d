@@ -27,9 +27,10 @@
 ;;   (defun label (p) → simple-string
 ;;
 ;; or, with `sly-flymake-hints-placement' set to `above', on a line of its
-;; own, so the DEFUN's line stays as written:
+;; own, so the DEFUN's line stays as written.  There is room for the argument
+;; types there, T for an unknown one:
 ;;
-;;   → simple-string
+;;   (t) → simple-string
 ;;   (defun label (p)
 ;;
 ;; `bindings': that, and the type of each LET variable.
@@ -47,6 +48,18 @@
 ;;
 ;;   ;; (declaim (ftype (function (t) simple-string) label))
 ;;   (defun label (p)
+;;
+;; The first three also say which conditions a function can let out, as far
+;; as is known, unless `sly-flymake-signals' is nil:
+;;
+;;   (defun load-config (path) → list · signals file-error +2
+;;
+;; +2: and two more, which `sly-flymake-signals-at-point' names.  With
+;; `above' that is a line over the types, which stay next to the DEFUN:
+;;
+;;   signals file-error +2
+;;   (string) → list
+;;   (defun load-config (path)
 ;;
 ;; `eldoc': nothing in the buffer; the echo area shows the type of the form
 ;; around point.
@@ -103,9 +116,10 @@
 (defcustom sly-flymake-hints-placement 'end-of-line
   "Where a DEFUN's result type goes, in every style that shows it.
 `end-of-line'  after the lambda list:  (defun label (p) → simple-string
-`above'        on a dim line of its own above the DEFUN, so the DEFUN's
-               line keeps only the code (and any sync mark):
-                 → simple-string
+`above'        on a dim line of its own above the DEFUN, after the types
+               of its arguments, so the DEFUN's line keeps only the code
+               (and any sync mark):
+                 (t) → simple-string
                  (defun label (p)
                A DEFUN with a DECLAIM FTYPE gets no such line, since the
                DECLAIM already says it.
@@ -163,9 +177,9 @@ puts its label at the same spot.")
 
 (defun sly-flymake-hints--kinds ()
   (pcase sly-flymake-inlay-hints-style
-    ('signatures '(:return))
-    ('bindings '(:return :bind))
-    ('full '(:return :bind :narrow))
+    ('signatures `(:return :types ,@(and sly-flymake-signals '(:signals))))
+    ('bindings `(:return :types :bind ,@(and sly-flymake-signals '(:signals))))
+    ('full `(:return :types :bind :narrow ,@(and sly-flymake-signals '(:signals))))
     ('lens '(:signature))
     (_ nil)))
 
@@ -178,14 +192,46 @@ puts its label at the same spot.")
     (v v)))
 
 (defun sly-flymake-hints--text (kind label &optional var)
-  "The string shown for a hint of KIND with LABEL (VAR for :narrow)."
-  (let ((l (if (eq kind :signature) label (sly-flymake-hints--short label)))
+  "The string shown for a hint of KIND with LABEL.
+VAR is the variable for :narrow; for :signals, non-nil after a result type."
+  ;; :signals is short already, and its end says how many more there are.
+  (let ((l (if (memq kind '(:signature :signals :types)) label (sly-flymake-hints--short label)))
         (ascii (sly-flymake-hints--ascii-p)))
     (pcase kind
       (:return (concat (if ascii " -> " " → ") l))
       (:bind (if ascii (concat " <" l ">") (concat " ∈ " l)))
       (:narrow (if ascii (format " => %s <%s>" var l) (format " ⇒ %s ∈ %s" var l)))
+      (:signals (concat (if var " · signals " " signals ") l))
+      (:types l)
       (:signature (concat ";; " l)))))
+
+(defun sly-flymake-hints--types-line (arguments result)
+  "The line above a DEFUN for ARGUMENTS, a list as a string, and RESULT."
+  (concat (truncate-string-to-width arguments (* 2 sly-flymake-hints-max-length) nil nil "…")
+          (sly-flymake-hints--text :return result)))
+
+(defun sly-flymake-hints--says-nothing-p (arguments result)
+  "Is RESULT vague and every type in the string ARGUMENTS unknown?"
+  (and (sly-flymake-hints--vague-p result)
+       (cl-every (lambda (word) (or (equal word "t") (string-match-p "\\`[&:]" word)))
+                 (split-string arguments "[ ()]+" t))))
+
+(defun sly-flymake-hints--arranged ()
+  "The hints to draw, from `sly-flymake-hints--last', in drawing order.
+Above a DEFUN, one (POS :types LINE) stands for its result and arguments."
+  (let ((hints sly-flymake-hints--last))
+    (when (and (eq sly-flymake-hints-placement 'above)
+               ;; An older Lisp side sends no arguments: keep the results then.
+               (cl-some (lambda (h) (and (eq (nth 1 h) :signature) (nth 4 h))) hints))
+      (setq hints (cl-loop for h in hints
+                           for (pos kind _ arguments result) = h
+                           unless (eq kind :return) collect h
+                           when (and (eq kind :signature) result
+                                     (not (sly-flymake-hints--says-nothing-p arguments result)))
+                           collect (list pos :types (sly-flymake-hints--types-line arguments result)))))
+    ;; :signals last, when it is known which result types are shown.
+    (let ((signals-p (lambda (h) (eq (nth 1 h) :signals))))
+      (append (cl-remove-if signals-p hints) (cl-remove-if-not signals-p hints)))))
 
 (defun sly-flymake-hints--vague-p (label)
   (member label sly-flymake-hints-hidden-types))
@@ -215,8 +261,8 @@ one after it."
 
 (defun sly-flymake-hints--above-p (kind)
   "Does a hint of KIND go on a line of its own above its line?"
-  (or (eq kind :signature)
-      (and (eq kind :return) (eq sly-flymake-hints-placement 'above))))
+  (or (memq kind '(:signature :types))
+      (and (memq kind '(:return :signals)) (eq sly-flymake-hints-placement 'above))))
 
 (defun sly-flymake-hints--make (pos kind label &optional var)
   (let* ((above (sly-flymake-hints--above-p kind))
@@ -229,7 +275,9 @@ one after it."
     (if above
         ;; A line of its own above the DEFUN's first line, at its indentation.
         (save-excursion
-          (goto-char pos)
+          ;; These come after the lambda list, which may span lines.
+          (goto-char (or (and (memq kind '(:return :signals)) (nth 1 (syntax-ppss pos)))
+                         pos))
           (back-to-indentation)
           (let ((col (current-column)) (bol (line-beginning-position)))
             (setq ov (make-overlay bol bol))
@@ -237,7 +285,12 @@ one after it."
       ;; Zero width, so the hint never hides or moves the text around it.
       (setq ov (make-overlay pos pos))
       (overlay-put ov 'after-string text))
-    (overlay-put ov 'priority sly-flymake-hints--priority)
+    ;; At the same spot, the higher priority's after-string comes first and
+    ;; its before-string last.  So the conditions follow the result type on
+    ;; the DEFUN's line, and go over the types above it: those read like the
+    ;; lambda list, and belong next to it.
+    (overlay-put ov 'priority (if (eq kind :signals) (1- sly-flymake-hints--priority)
+                                sly-flymake-hints--priority))
     (overlay-put ov 'sly-hint-kind 'type)
     (overlay-put ov 'sly-flymake-hint kind)
     (push ov sly-flymake-hints--overlays)
@@ -250,7 +303,7 @@ one after it."
           (seen (make-hash-table :test 'equal)))
       (save-restriction
         (widen)
-        (dolist (h sly-flymake-hints--last)
+        (dolist (h (sly-flymake-hints--arranged))
           (pcase h
             (`(,pos ,kind ,label . ,more)
              (when (and (memq kind kinds) (not (eq label :type))
@@ -264,7 +317,13 @@ one after it."
                         ;; One hint per kind and place.
                         (not (gethash (list pos kind) seen)))
                (puthash (list pos kind) t seen)
-               (sly-flymake-hints--make pos kind label (and (eq kind :narrow) (car more)))))))))))
+               (sly-flymake-hints--make
+                pos kind label
+                (pcase kind
+                  (:narrow (car more))
+                  ;; On a line of its own, it follows nothing.
+                  (:signals (and (not (sly-flymake-hints--above-p kind))
+                                 (gethash (list pos :return) seen)))))))))))))
 
 (defun sly-flymake-hints--receive (buffer hints)
   "Value of `sly-flymake-hints-function': HINTS arrived for BUFFER."
@@ -342,13 +401,19 @@ edit, until the next check says where the forms are now."
   (let* ((start (or start (point-min))) (end (or end (point-max)))
          (inserts (cl-loop for ov in sly-flymake-hints--overlays
                            when (<= start (overlay-start ov) end)
-                           collect (cons (overlay-start ov) (or (overlay-get ov 'before-string)
-                                                                (overlay-get ov 'after-string))))))
-    (setq inserts (sort inserts (lambda (a b) (> (car a) (car b)))))
+                           for before = (overlay-get ov 'before-string)
+                           for priority = (overlay-get ov 'priority)
+                           collect (list (overlay-start ov) (or before (overlay-get ov 'after-string))
+                                         ;; Emacs's order at one spot: before-strings by
+                                         ;; rising priority, then after-strings by falling.
+                                         (if before priority (- 1000 priority))))))
+    ;; From the end, so that positions stay right.
+    (setq inserts (sort inserts (lambda (a b) (or (> (car a) (car b))
+                                                  (and (= (car a) (car b)) (> (nth 2 a) (nth 2 b)))))))
     (let ((text (buffer-substring-no-properties start end)))
       (dolist (i inserts text)
         (let ((p (- (car i) start)))
-          (setq text (concat (substring text 0 p) (substring-no-properties (cdr i)) (substring text p))))))))
+          (setq text (concat (substring text 0 p) (substring-no-properties (nth 1 i)) (substring text p))))))))
 
 ;;;; Mode
 

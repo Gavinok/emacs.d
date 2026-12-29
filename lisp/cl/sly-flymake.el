@@ -32,6 +32,11 @@
 ;; `sly-flymake-types-file' to nil to turn it off, and
 ;; `sly-flymake-type-strictness' to say how much it reports.
 ;;
+;; The same check works out which conditions a function can let out.  Name
+;; the ones that should handle every error in `sly-flymake-boundaries', and
+;; `sly-flymake-signals' says what to report; sly-flymake-signals.el has
+;; commands that use it.
+;;
 ;; Nothing showing up?  M-x sly-flymake-status says why: not connected,
 ;; a check stuck or failed, the backend disabled, wrong package...  Failures
 ;; also show as an error on the first line and in M-x flymake-switch-to-log-buffer.
@@ -80,6 +85,33 @@ leaving out number and array mismatches that untyped code is full of.
   "Flymake type for the type checker's \"may not be\" warnings."
   :type '(choice (const :warning) (const :note)))
 
+(defcustom sly-flymake-signals 'boundaries
+  "What to report about the conditions that code can signal.
+nil: nothing.
+`boundaries': a warning where an error gets out of a function named in
+`sly-flymake-boundaries'.
+`calls': that, and a note on every form that lets a condition out of its
+function.
+Inlay hints show each function's conditions unless this is nil.  The type
+checker finds them, so `sly-flymake-types-file' must be set."
+  :type '(choice (const :tag "Nothing" nil)
+                 (const :tag "Errors that escape a boundary" boundaries)
+                 (const :tag "Those, and a note per call" calls)))
+
+(defcustom sly-flymake-scan-libraries t
+  "Whether to find out what the libraries a buffer calls can signal.
+The first check of a buffer that calls a library loaded with ASDF then has
+the Lisp read the library's sources and those of what it depends on, once.
+Nothing is compiled or loaded, but the library's macros are expanded.
+`sly-flymake-scan-system' does it by hand."
+  :type 'boolean)
+
+(defcustom sly-flymake-boundaries nil
+  "Names of the functions that should handle every error, like (\"main\").
+Meant to be set per file or directory."
+  :type '(repeat string)
+  :safe (lambda (v) (and (listp v) (cl-every #'stringp v))))
+
 (defcustom sly-flymake-style-warning-type :warning
   "Flymake type for SBCL style warnings (undefined functions, unused variables)."
   :type '(choice (const :warning) (const :note)))
@@ -113,6 +145,12 @@ every time instead."
 (put 'sly-flymake-hole 'face 'sly-flymake-hole)
 (put 'sly-flymake-hole 'flymake-type-name "hole")
 
+;; Conditions that get out of a function.
+(put 'sly-flymake-signal-warning 'flymake-category 'flymake-warning)
+(put 'sly-flymake-signal-warning 'flymake-type-name "unhandled")
+(put 'sly-flymake-signal-note 'flymake-category 'flymake-note)
+(put 'sly-flymake-signal-note 'flymake-type-name "signals")
+
 ;; Type checker diagnostics: a "type" error will fail every time the code
 ;; runs, so it looks like SBCL's own type warnings; a "type?" warning may.
 (put 'sly-flymake-type-error 'flymake-category 'flymake-warning)
@@ -127,6 +165,12 @@ the buffer and a list of hints, in buffer positions: (POS KIND LABEL),
 (POS :narrow TYPE VARIABLE), or (START END :type LABEL) for the type of
 the form there.  Set by
 `sly-flymake-inlay-hints-mode'.")
+
+(defvar-local sly-flymake--signal-sites nil
+  "From the last check: (START END KIND CONDITIONS MESSAGE RANKS RESTARTS) for each
+form that lets conditions out of its function, in buffer positions.")
+(defvar-local sly-flymake--signals-tick nil
+  "`buffer-chars-modified-tick' when `sly-flymake--signal-sites' arrived.")
 
 (defvar-local sly-flymake--request 0)
 (defvar sly-flymake--clear-cache nil
@@ -255,6 +299,7 @@ debugger: that covers errors, stack and heap exhaustion (any
                                             ((eq sly-flymake-type-strictness 'pedantic) :pedantic)
                                             (sly-flymake-type-strictness :relaxed)
                                             (t :certain))
+                               :boundaries `(cl:quote ,(and sly-flymake-signals sly-flymake-boundaries))
                                :hints (if sly-flymake-hints-function 'cl:t 'cl:nil))))
 
 (defun sly-flymake--set-notes-form ()
@@ -301,7 +346,17 @@ debugger: that covers errors, stack and heap exhaustion (any
           (if (eq sly-flymake-type-warning-type :note) 'flymake-note 'flymake-warning))
      'sly-flymake-type-warning)
     (:type-note 'sly-flymake-type-note)
+    (:signal-warning 'sly-flymake-signal-warning)
+    (:signal-note 'sly-flymake-signal-note)
     (_ :warning)))
+
+(defun sly-flymake--signal-diagnostics (result)
+  "What `sly-flymake-signals' wants reported of RESULT, as plain diagnostics."
+  (cl-loop for (start end kind conditions message) in (plist-get result :signals)
+           when (or (eq sly-flymake-signals 'calls)
+                    (and sly-flymake-signals (eq kind :boundary)))
+           collect (list start end (if (eq kind :boundary) :signal-warning :signal-note)
+                         message (list :conditions conditions))))
 
 (defun sly-flymake--make-diagnostics (buffer result &optional base)
   "Make Flymake diagnostics in BUFFER from RESULT.
@@ -313,6 +368,7 @@ BASE is the buffer position of character 0 of the text that was checked."
             (diags (plist-get result :diagnostics)))
         (unless (and (listp result) (listp diags))
           (error "Expected (:diagnostics LIST ...)"))
+        (setq diags (append diags (sly-flymake--signal-diagnostics result)))
         (mapcar (lambda (d)
                   (pcase-let ((`(,start ,end ,severity ,message ,data) d))
                     (unless (and (integerp start) (integerp end) (stringp message))
@@ -469,6 +525,12 @@ prompt changes the buffer but not the input that was checked."
                        (sly-flymake--set-state nil)
                        (flymake-log :debug "Check %d done %S" id sly-flymake-last-stats)
                        (funcall report-fn (sly-flymake--make-diagnostics buffer result base))
+                       (sly-flymake--scan-libraries result)
+                       (when (sly-flymake--text-unchanged-p text base)
+                         (setq sly-flymake--signal-sites
+                               (mapcar (lambda (s) `(,(+ base (nth 0 s)) ,(+ base (nth 1 s)) ,@(nthcdr 2 s)))
+                                       (plist-get result :signals))
+                               sly-flymake--signals-tick (buffer-chars-modified-tick)))
                        (when (and sly-flymake-hints-function (plist-member result :hints)
                                   ;; Edited meanwhile: these positions are off, and
                                   ;; the edit has its own check coming.
@@ -536,6 +598,38 @@ prompt changes the buffer but not the input that was checked."
                                 (> (flymake-diagnostic-beg d) (point)))
                       minimize (flymake-diagnostic-beg d))))
     (if (and pos (> pos 0)) (goto-char pos) (user-error "No more holes"))))
+
+;;;; Libraries
+
+(defun sly-flymake-scan-system (system &optional quiet)
+  "Find out what the functions of the loaded ASDF SYSTEM can signal.
+QUIET, from Lisp, says nothing unless it fails."
+  (interactive
+   (list (read-string "Scan the ASDF system: ")))
+  (unless quiet (message "Scanning %s..." system))
+  (let ((buffer (current-buffer)))
+    (sly-flymake--eval-async
+     (sly-flymake--remote-call "SCAN-SYSTEM" system)
+     (lambda (result)
+       (if (plist-get result :failed)
+           (message "Could not scan %s: %s" system (plist-get result :failed))
+         (flymake-log :debug "Scanned %s: %S" system result)
+         (unless quiet
+           (message "%s: %d of %d functions can signal something (%d files, %.1fs)"
+                    system (plist-get result :signalling) (plist-get result :functions)
+                    (plist-get result :files) (/ (plist-get result :ms) 1000.0)))
+         (when (buffer-live-p buffer)
+           (with-current-buffer buffer
+             (when (and (bound-and-true-p sly-flymake-mode) flymake-mode)
+               (flymake-start t)))))))))
+
+(defun sly-flymake--scan-libraries (result)
+  "Scan what RESULT, a check's reply, says is called but not known."
+  (when (and sly-flymake-signals sly-flymake-scan-libraries)
+    ;; One at a time: a scan covers what the system depends on, and the check
+    ;; after it names what is still left.
+    (when-let* ((system (car (plist-get result :unscanned))))
+      (sly-flymake-scan-system system t))))
 
 ;;;; Status
 

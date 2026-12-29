@@ -3,7 +3,8 @@
 ;;;; Prototype, SBCL only (uses sb-c / sb-kernel internals).
 ;;;;
 ;;;; Entry point: (slynk-flymake:check-buffer TEXT PACKAGE-NAME &key buffer-id clear-cache hints)
-;;;; returns (:diagnostics ((start end severity message data) ...) :hints (...) :stats (...))
+;;;; returns (:diagnostics ((start end severity message data) ...) :hints (...)
+;;;;          :signals ((start end kind conditions message ranks restarts) ...) :stats (...))
 ;;;; with 0-based character offsets into TEXT.  :hints is there only when asked for.
 ;;;;
 ;;;; When slynk-types.lisp is loaded too, its type checker runs over the same
@@ -30,7 +31,7 @@
   (:use #:cl)
   (:export #:check-buffer #:clear-cache #:*report-notes* #:*use-typed-holes* #:*opaque-macros*
            #:*type-check* #:*type-strictness*
-           #:sync-status #:loaded-source))
+           #:sync-status #:loaded-source #:scan-system #:condition-tree))
 
 (in-package #:slynk-flymake)
 
@@ -828,11 +829,11 @@ checker expands them as the compile step does.  NIL if they don't compile."
                            "conflicting with")))))
         sbcl-diags))
 
-(defun type-check-tls (tls ctx map text hints)
-  "Returns (values diagnostics hints) from slynk-types, positions in TEXT."
+(defun type-check-tls (tls ctx map text hints &optional boundaries)
+  "Returns (values diagnostics hints signals) from slynk-types, positions in TEXT."
   (let ((check (types-function "CHECK-TOPLEVELS")))
     (when check
-      (multiple-value-bind (diags hs)
+      (multiple-value-bind (diags hs signals)
           (funcall check
                    (mapcar (lambda (tl) (list (tl-form tl) (tl-start tl) (tl-end tl) (tl-scratch tl)))
                            tls)
@@ -841,7 +842,8 @@ checker expands them as the compile step does.  NIL if they don't compile."
                    :macro-env (buffer-macro-env ctx)
                    :opaque-macros *opaque-macros*
                    :strict *type-strictness*
-                   :collect hints)
+                   :collect hints
+                   :boundaries boundaries)
         (values (mapcar (lambda (d)
                           (list (first d) (second d) (third d) (clean-scratch-names (fourth d))
                                 (list :source "slynk-types")))
@@ -852,7 +854,16 @@ checker expands them as the compile step does.  NIL if they don't compile."
                                      (mapcar #'clean-scratch-names (cdddr h)))
                               (list* (first h) (second h) (clean-scratch-names (third h))
                                      (mapcar #'clean-scratch-names (cdddr h)))))
-                        hs))))))
+                        hs)
+                (mapcar (lambda (s)
+                          (destructuring-bind (start end kind conditions message ranks restarts) s
+                            (list start end kind (mapcar #'clean-scratch-names conditions)
+                                  (clean-scratch-names message) ranks
+                                  (mapcar (lambda (rs)
+                                            (mapcar (lambda (r) (list (clean-scratch-names (first r)) (second r)))
+                                                    rs))
+                                          restarts))))
+                        signals))))))
 
 ;;;; ------------------------------------------------------------------
 ;;;; Entry point
@@ -877,8 +888,9 @@ checker expands them as the compile step does.  NIL if they don't compile."
                                                        (setf (gethash fn *macro-ids*)
                                                              (incf *macro-counter*)))))))))
 
-(defun check-buffer (text package-name &key buffer-id clear-cache repl hints (types :default))
-  "TYPES: :OFF, :CERTAIN, :RELAXED or :PEDANTIC for the type checker;
+(defun check-buffer (text package-name &key buffer-id clear-cache repl hints (types :default) boundaries)
+  "BOUNDARIES: names of functions that should handle every error.
+TYPES: :OFF, :CERTAIN, :RELAXED or :PEDANTIC for the type checker;
 :DEFAULT goes by *TYPE-CHECK* and *TYPE-STRICTNESS*."
   (sb-thread:with-recursive-lock (*lock*)
     (let* ((*type-check* (if (eq types :default) *type-check* (not (eq types :off))))
@@ -896,7 +908,7 @@ checker expands them as the compile step does.  NIL if they don't compile."
                   (if (and e (not clear-cache) (< (- now (car e)) *cache-ttl*)) (cdr e) (make-hash-table :test 'equal))))
            (new (make-hash-table :test 'equal))
            (diags '()) (compiled 0) (cached 0) (scratch '()) (ntls 0)
-           (type-hints '()) (type-ms nil))
+           (type-hints '()) (signals '()) (unscanned '()) (type-ms nil))
       (unwind-protect
            (multiple-value-bind (tls read-diags scratch-alist)
                (read-toplevel-forms text (guess-package package-name) map)
@@ -957,9 +969,9 @@ checker expands them as the compile step does.  NIL if they don't compile."
                ;; The type checker sees every form each time: what it says about
                ;; one depends on the others, so its results aren't cached.
                (let ((t1 (get-internal-real-time)))
-                 (multiple-value-bind (tdiags ths)
-                     (handler-case (type-check-tls tls ctx map text hints)
-                       (error () (values nil nil)))
+                 (multiple-value-bind (tdiags ths sigs)
+                     (handler-case (type-check-tls tls ctx map text hints boundaries)
+                       (error () (values nil nil nil)))
                    (when (types-function "CHECK-TOPLEVELS")
                      ;; (reveal-type x) is the checker's, not an undefined function.
                      (setf diags (remove-if (lambda (d)
@@ -971,7 +983,8 @@ checker expands them as the compile step does.  NIL if they don't compile."
                      (unless (and (member (third d) '(:type-error :type-warning))
                                   (sbcl-says-the-same-p d diags))
                        (push d diags)))
-                   (setf type-hints ths)
+                   (setf type-hints ths signals sigs
+                         unscanned (ignore-errors (unscanned-systems)))
                    (when (types-function "CHECK-TOPLEVELS")
                      (setf type-ms (round (* 1000 (- (get-internal-real-time) t1))
                                           internal-time-units-per-second)))))
@@ -998,8 +1011,114 @@ checker expands them as the compile step does.  NIL if they don't compile."
                            (append (and type-ms (list :type-ms type-ms))
                                    (list :ms (round (* 1000 (- (get-internal-real-time) t0))
                                                     internal-time-units-per-second))))
-             (and hints (list :hints type-hints))))))
+             (append (and signals (list :signals signals))
+                     (and unscanned (list :unscanned unscanned))
+                     (and hints (list :hints type-hints)))))))
 
+
+;;;; ------------------------------------------------------------------
+;;;; Libraries: what can their functions signal?
+
+(defun asdf-call (name &rest args)
+  "Call ASDF's function NAME. ASDF may not be loaded, and we don't load it."
+  (let ((f (and (find-package "ASDF") (find-symbol name "ASDF"))))
+    (unless (and f (fboundp f)) (error "ASDF is not loaded"))
+    (apply f args)))
+
+(defun system-source-files (system dependencies)
+  "The Lisp files of the ASDF system SYSTEM as built here, in load order;
+those of what it depends on too, if DEPENDENCIES."
+  (let ((source-file (find-symbol "CL-SOURCE-FILE" "ASDF")))
+    (loop for c in (asdf-call "REQUIRED-COMPONENTS" (asdf-call "FIND-SYSTEM" system)
+                              :other-systems dependencies)
+          when (typep c source-file)
+            collect (asdf-call "COMPONENT-PATHNAME" c))))
+
+(defvar *scanned-systems* (make-hash-table :test 'equal)
+  "Systems SCAN-SYSTEM has done, or tried to.")
+(defvar *package-systems* (make-hash-table :test 'equal)
+  "Package name -> name of the ASDF system it is from, or NIL.")
+
+(defun function-system (name)
+  "The loaded ASDF system whose directory has the source of the function NAME."
+  (let ((path (ignore-errors
+               (sb-introspect:definition-source-pathname
+                (sb-introspect:find-definition-source (fdefinition name)))))
+        (best nil) (length 0))
+    (when path
+      (let ((file (namestring (or (ignore-errors (truename path)) path))))
+        (dolist (system (asdf-call "ALREADY-LOADED-SYSTEMS"))
+          (let ((dir (ignore-errors
+                      (namestring (truename (asdf-call "SYSTEM-SOURCE-DIRECTORY" system))))))
+            ;; Systems can share a directory (conc, conc/net): the main one
+            ;; has the shortest name.
+            (when (and dir (eql (mismatch dir file) (length dir))
+                       (or (> (length dir) length)
+                           (and (= (length dir) length) best (< (length system) (length best)))))
+              (setf best system length (length dir)))))))
+    best))
+
+(defun unscanned-systems ()
+  "Loaded systems that the last check's buffer calls into, and that
+SCAN-SYSTEM hasn't done."
+  (let ((unknown (types-function "UNKNOWN-CALLEES")) (out '()))
+    (when (and unknown (find-package "ASDF"))
+      (dolist (name (funcall unknown) out)
+        (let* ((package (symbol-package name)) (key (and package (package-name package))))
+          (when (and key (not (sb-ext:package-locked-p package)))
+            (multiple-value-bind (system known) (gethash key *package-systems*)
+              (unless known
+                (setf system (ignore-errors (function-system name))
+                      (gethash key *package-systems*) system))
+              (when (and system (not (gethash system *scanned-systems*)))
+                (pushnew system out :test #'equal)))))))))
+
+(defun condition-tree (names package-name operators)
+  "SLYNK-TYPES:CONDITION-TREE, for Emacs."
+  (funcall (or (types-function "CONDITION-TREE")
+               (error "The type checker, slynk-types, is not loaded"))
+           names (guess-package package-name) operators))
+
+(defun read-source-file (file)
+  (flet ((try (format)
+           (with-open-file (s file :external-format format)
+             (let* ((text (make-string (file-length s))) (n (read-sequence text s)))
+               (subseq text 0 n)))))
+    (handler-case (try :utf-8) (error () (try :latin-1)))))
+
+(defun scan-system (system &key (dependencies t))
+  "Read the sources of the loaded ASDF system SYSTEM and what it depends on,
+and work out what their functions can signal. Nothing is compiled or run,
+except for macros being expanded.  Later checks use the result."
+  (let ((scan (types-function "SCAN-TOPLEVELS")) (t0 (get-internal-real-time))
+        (scratch '()) (items '()) (skipped '())
+        (files (system-source-files system dependencies)))
+    (unless scan (error "The type checker, slynk-types, is not loaded"))
+    (setf (gethash system *scanned-systems*) t)
+    (when dependencies
+      (dolist (c (asdf-call "REQUIRED-COMPONENTS" (asdf-call "FIND-SYSTEM" system)
+                            :other-systems t :component-type (find-symbol "SYSTEM" "ASDF")))
+        (setf (gethash (asdf-call "COMPONENT-NAME" c) *scanned-systems*) t)))
+    (sb-thread:with-recursive-lock (*lock*)
+      (unwind-protect
+           (let ((*error-output* (make-broadcast-stream)) (*holes* (make-hash-table)) (*hole-counter* 0))
+             (dolist (file files)
+               (handler-case
+                   (multiple-value-bind (tls diags packages)
+                       (read-toplevel-forms (read-source-file file) (find-package "CL-USER")
+                                            (make-hash-table :test 'eq))
+                     (setf scratch (append packages scratch))
+                     (when diags (push (cons (namestring file) (fourth (first diags))) skipped))
+                     (dolist (tl tls)
+                       (push (list (tl-form tl) (tl-start tl) (tl-end tl) (tl-scratch tl)) items)))
+                 (error (e) (push (cons (namestring file) (condition-message e)) skipped))))
+             (multiple-value-bind (functions signalling)
+                 (funcall scan (nreverse items) :opaque-macros *opaque-macros*)
+               (list :files (length files) :functions functions :signalling signalling
+                     ;; files read only up to a problem, with the problem
+                     :incomplete (nreverse skipped)
+                     :ms (round (* 1000 (- (get-internal-real-time) t0)) internal-time-units-per-second))))
+        (dolist (e scratch) (ignore-errors (delete-package (cdr e))))))))
 
 ;;;; ------------------------------------------------------------------
 ;;;; Out-of-sync marks: is what this buffer defines what the image is running?

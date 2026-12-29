@@ -18,6 +18,7 @@
 ;;;;   * CLOS: generic function arguments against method specializers,
 ;;;;     MAKE-INSTANCE initargs against slot :TYPE, readers' slot types
 ;;;;   * REVEAL-TYPE, as in mypy
+;;;;   * the conditions a function can signal (see "Conditions" below)
 ;;;;
 ;;;; Severities: :TYPE-ERROR (the types can never overlap, so the call fails
 ;;;; every time it runs), :TYPE-WARNING (it may fail), :TYPE-NOTE.
@@ -30,7 +31,8 @@
   (:use #:cl)
   (:export #:check-toplevels #:check-form #:check-defun #:reveal-type
            #:*strict* #:*loaded-date* #:print-diagnostics #:reset #:signature-of
-           #:install #:uninstall))
+           #:install #:uninstall
+           #:*known-signals* #:*deferring-functions* #:forget-signals #:scan-toplevels #:signals-of #:condition-tree))
 
 (in-package #:slynk-types)
 
@@ -282,6 +284,555 @@ check happens inside), so read the structure description instead."
                                                  (eq (symbol-package name) (find-package :cl)))
                                             :stdlib :image)))))))
 
+(defvar *exit-env* nil
+  "Set by an IF with a branch that never returns, like (unless x (error ...)):
+the environment that holds after it, for the rest of the body.")
+
+;;; ------------------------------------------------------------------
+;;; Conditions: which ones can a function let out?
+;;;
+;;; While the walker goes through a body it records EVENTs: a condition
+;;; signalled here, or a call that lets out whatever its callee does, each
+;;; with the handlers around it. SOLVE-SIGNALS then propagates along the
+;;; calls until nothing changes. No body is walked again for that, so a long
+;;; chain of calls costs nothing extra.
+;;;
+;;; What it says is a "can", and silence proves nothing: SBCL doesn't record
+;;; what compiled code signals, so a callee is known only when it is in this
+;;; buffer, in one checked before (*SEEN-SIGNALS*), or in *KNOWN-SIGNALS*.
+;;; Left out on purpose: WARN, and the TYPE-ERRORs nearly any call can give.
+
+(defvar *recording* nil "Record events? Only in a buffer check's last pass.")
+(defvar *node* nil "The function body whose events are being recorded.")
+(defvar *nodes* '() "Every NODE of this check.")
+(defvar *frames* '() "HANDLER-CASE and HANDLER-BIND forms around this one, innermost first.")
+(defvar *local-nodes* '() "alist local function name -> NODE")
+(defvar *condition-vars* '() "alist handler variable -> the CLAUSE that binds it")
+(defvar *buffer-conditions* nil "Condition name -> parents, for the buffer's DEFINE-CONDITIONs.")
+(defvar *callback* nil "True while walking a function given directly as an argument.")
+(defvar *handler-body* nil "True inside a HANDLER-BIND handler.")
+
+(defstruct node name key form package (events '()) (out '()))
+(defstruct event kind what form frames)   ; KIND: :CONDITION, :CALL, :LOCAL, :RETHROW
+(defstruct clause spec (catches t) (caught '()))
+;; ORIGIN: the function that signals it. RESTARTS: alist of the restarts set up
+;; between there and here -> how many arguments each needs. Some way here goes
+;; through each of them; not every way need do.
+(defstruct signalled name seriousp origin (restarts '()))
+(defstruct restart-frame restarts)      ; in *FRAMES*, for a RESTART-CASE
+
+(defun merge-signalled (new list)
+  "LIST with the condition NEW in it. Second value: is that any different?"
+  (let ((old (find (signalled-name new) list :key #'signalled-name)))
+    (cond ((null old) (values (cons new list) t))
+          ((subsetp (signalled-restarts new) (signalled-restarts old) :key #'car) (values list nil))
+          (t (let ((both (copy-signalled old)))
+               (setf (signalled-restarts both)
+                     (union (signalled-restarts old) (signalled-restarts new) :key #'car))
+               (values (substitute both old list) t))))))
+
+(defun merge-all-signalled (new list)
+  (dolist (c new list) (setf list (merge-signalled c list))))
+
+(defvar *seen-signals* (make-hash-table :test 'equal)
+  "Function name -> alist of (method key . SIGNALLEDs), from the last check of
+the buffer that defines it. This is what makes calls between files work.")
+(defvar *unknown-callees* '() "What the last check called and knows nothing about.")
+(defun forget-signals () (clrhash *seen-signals*) t)
+
+(defvar *deferring-functions* '("MAKE-THREAD")
+  "Names, in any package, of functions that call their function argument
+later or elsewhere, so the handlers around the call don't cover it.")
+
+(defun literal-arg (args key default)
+  "The constant value of keyword KEY in ARGS, DEFAULT, or :UNKNOWN."
+  (let ((tail (loop for tail on args by #'cddr when (eq (car tail) key) return tail)))
+    (cond ((null tail) default)
+          ((constantp (second tail)) (ignore-errors (eval (second tail))))
+          (t :unknown))))
+
+(defun eof-signals (position &rest more)
+  "END-OF-FILE unless the argument at POSITION, EOF-ERROR-P, is a literal NIL."
+  (lambda (args)
+    (append (unless (and (nthcdr position args) (null (nth position args))) '("END-OF-FILE"))
+            more)))
+
+(defvar *known-signals*
+  (list
+   (cons "OPEN" (lambda (args)
+                  (unless (and (null (literal-arg (cdr args) :if-does-not-exist :error))
+                               (eq (literal-arg (cdr args) :direction :input) :input))
+                    '("FILE-ERROR"))))
+   (cons "READ-LINE" (eof-signals 1)) (cons "READ-CHAR" (eof-signals 1))
+   (cons "READ-BYTE" (eof-signals 1)) (cons "PEEK-CHAR" (eof-signals 2))
+   (cons "READ" (eof-signals 1 "READER-ERROR"))
+   (cons "READ-FROM-STRING" (eof-signals 1 "READER-ERROR"))
+   (cons "PARSE-INTEGER" (lambda (args)
+                           (when (null (literal-arg (cdr args) :junk-allowed nil)) '("PARSE-ERROR"))))
+   '("LOAD" "FILE-ERROR") '("DELETE-FILE" "FILE-ERROR") '("RENAME-FILE" "FILE-ERROR")
+   '("TRUENAME" "FILE-ERROR") '("FILE-WRITE-DATE" "FILE-ERROR") '("FILE-AUTHOR" "FILE-ERROR")
+   '("DIRECTORY" "FILE-ERROR") '("ENSURE-DIRECTORIES-EXIST" "FILE-ERROR")
+   ;; usocket looks the class up in a table, by the error it got.
+   '("USOCKET:HANDLE-CONDITION" "USOCKET:SOCKET-ERROR" "USOCKET:NS-ERROR")
+   '("SB-BSD-SOCKETS:SOCKET-CONNECT" "SB-BSD-SOCKETS:SOCKET-ERROR")
+   (cons "UIOP/RUN-PROGRAM:RUN-PROGRAM"
+         (lambda (args)
+           (unless (eq (literal-arg (cdr args) :ignore-error-status nil) t)
+             '("UIOP/RUN-PROGRAM:SUBPROCESS-ERROR")))))
+  "What functions without source here signal: (NAME CONDITION...), or
+(NAME . FUNCTION) where FUNCTION gets the call's argument forms and returns
+the conditions. Names are strings, \"PACKAGE:NAME\", or just the name for CL,
+so an entry for a library that isn't loaded does no harm.")
+
+(defun known-symbol (string)
+  (let* ((colon (position #\: string))
+         (package (find-package (if colon (subseq string 0 colon) "COMMON-LISP"))))
+    (and package (find-symbol (if colon (subseq string (1+ colon)) string) package))))
+
+(defun known-signals (name args)
+  (when (symbolp name)
+    (loop for (known . what) in *known-signals*
+          when (eq (known-symbol known) name)
+            return (loop for c in (if (functionp what) (funcall what args) what)
+                         for sym = (known-symbol c)
+                         when sym collect (make-signalled :name sym :seriousp t :origin name)))))
+
+(defun condition-subtype-p (name spec)
+  "Is the condition NAME surely a SPEC? The buffer's DEFINE-CONDITIONs win
+over the image's."
+  (cond ((and (consp spec) (eq (car spec) 'or)) (some (lambda (s) (condition-subtype-p name s)) (cdr spec)))
+        ((and (consp spec) (eq (car spec) 'and)) (every (lambda (s) (condition-subtype-p name s)) (cdr spec)))
+        ((or (eq name spec) (member spec '(t condition))) t)
+        (t (multiple-value-bind (parents here)
+               (if *buffer-conditions* (gethash name *buffer-conditions*) (values nil nil))
+             (if here
+                 (some (lambda (p) (condition-subtype-p p spec)) parents)
+                 (let ((a (safe-ct name)) (b (safe-ct spec)))
+                   (and a b (values (sb-kernel:csubtypep a b)))))))))
+
+(defun note-event (kind what)
+  (when (and *recording* *node*)
+    (push (make-event :kind kind :what what :form *context* :frames *frames*)
+          (node-events *node*))))
+
+(defmacro with-node ((name key form) &body body)
+  "Record BODY's events as those of the function NAME. KEY tells methods apart."
+  `(let* ((*node* (and *recording* (make-node :name ,name :key ,key :form ,form :package *package*)))
+          (*frames* '()) (*local-nodes* '()) (*condition-vars* '()))
+     (when *node* (push *node* *nodes*))
+     ,@body))
+
+(defun function-form-p (form)
+  (and (consp form) (member (car form) '(lambda function))))
+
+(defun deferring-p (name)
+  (and (symbolp name) (member (symbol-name name) *deferring-functions* :test #'string=)))
+
+(defun note-function-argument (arg)
+  "#'NAME given to a function: taken to be called there."
+  (when (and (consp arg) (eq (car arg) 'function) (not (function-form-p (second arg))))
+    (note-call (second arg) '())))
+
+(defun possible-conditions (form)
+  "The condition names FORM, the first argument of ERROR, can evaluate to, as
+in (error (case errno (1 'refused) (t 'os-error))). Second value: is that all
+of them?"
+  (flet ((all (forms)
+           (let ((names '()) (known t))
+             (dolist (f forms (values names known))
+               (multiple-value-bind (more ok) (possible-conditions f)
+                 (setf names (union names more) known (and known ok)))))))
+    (cond ((null form) (values '() t))
+          ((atom form) (values '() nil))
+          (t (case (car form)
+               ((quote) (if (symbolp (second form)) (values (list (second form)) t) (values '() nil)))
+               ((make-condition) (possible-conditions (second form)))
+               ((if) (all (cddr form)))
+               ((or) (all (cdr form)))
+               ;; A table of conditions with a default: the default is their
+               ;; common parent, or the author would not fall back on it.
+               ((gethash) (if (cdddr form) (possible-conditions (fourth form)) (values '() nil)))
+               ((cond) (all (mapcar (lambda (c) (car (last c))) (cdr form))))
+               ((case ecase ccase typecase etypecase ctypecase)
+                (all (mapcar (lambda (c) (car (last (cdr c)))) (cddr form))))
+               ((progn let let* and when unless the) (all (last form)))
+               (t (values '() nil)))))))
+
+(defun note-call (name args)
+  "Record what the call of NAME with the forms ARGS can signal."
+  (when (and *recording* *node*)
+    (cond
+      ((assoc name *local-nodes* :test #'equal)
+       (note-event :local (cdr (assoc name *local-nodes* :test #'equal))))
+      ((member name '(error cerror signal))
+       (let* ((datum (if (eq name 'cerror) (second args) (first args)))
+              (clause (and (symbolp datum) (cdr (assoc datum *condition-vars*))))
+              (seriousp (not (eq name 'signal))))
+         (flet ((note (condition)
+                  (note-event :condition (make-signalled :name condition :seriousp seriousp
+                                                         :origin (node-name *node*)
+                                                         :restarts (and (eq name 'cerror)
+                                                                        '((continue . 0)))))))
+           (cond (clause (note-event :rethrow clause))
+                 ((stringp datum) (note (if seriousp 'simple-error 'simple-condition)))
+                 (t (multiple-value-bind (names all) (possible-conditions datum)
+                      (mapc #'note names)
+                      ;; some other condition, decided at run time
+                      (unless (and all names) (note (if seriousp 'error 'condition)))))))))
+      (t (note-event :call (cons name args))
+         (when (member name '(funcall apply)) (note-named-call args))))))
+
+(defun note-named-call (args)
+  "FUNCALL or APPLY with the forms ARGS: note the call of a function given as
+a quoted name, or by strings through UIOP:SYMBOL-CALL."
+  (flet ((quoted (form)
+           (if (and (consp form) (eq (car form) 'quote)) (second form) (and (atom form) form))))
+    (let ((f (first args)))
+      (when (and (consp f) (eq (car f) 'quote) (symbolp (second f)) (second f))
+        (note-call (second f) (rest args)))
+      (when (and (consp f) (member (car f) '(quote function))
+                 (symbolp (second f)) (string= (symbol-name (second f)) "SYMBOL-CALL"))
+        (note-symbol-call (quoted (second args)) (quoted (third args)))))))
+
+(defun note-symbol-call (package name)
+  (let* ((package (and package (typep package '(or symbol string)) (find-package package)))
+         (symbol (and package name (typep name '(or symbol string)) (find-symbol (string name) package))))
+    (when symbol (note-call symbol '()))))
+
+(defun walk-quietly (thunk)
+  "Walk code the type checker leaves alone, for its events only."
+  (when (and *recording* *node*)
+    (let ((*diags* '()) (*collect* nil) (*exit-env* nil))
+      (ignore-errors (funcall thunk))))
+  (dyn))
+
+(defun walk-macrolet (form env)
+  (walk-quietly
+   (lambda ()
+     (let ((*macro-env*
+             (sb-cltl2:augment-environment
+              *macro-env*
+              :macro (loop for (name ll . body) in (second form)
+                           collect (list name (sb-cltl2:enclose
+                                               (sb-cltl2:parse-macro name ll body *macro-env*)
+                                               *macro-env*))))))
+       (walk-body (nth-value 1 (parse-declares (cddr form))) env)))))
+
+(defun walk-symbol-macrolet (form env)
+  (walk-quietly
+   (lambda ()
+     (walk-body (nth-value 1 (parse-declares (cddr form)))
+                ;; the names stand for forms, whatever a variable outside is
+                (append (mapcar (lambda (b) (cons (first b) (cons (dyn) nil))) (second form)) env)))))
+
+(defun walk-local-functions (form env)
+  "FLET and LABELS: each function gets a node, so that it signals where it is
+called, not where it is defined."
+  (let* ((defs (second form))
+         (new (and *recording* *node*
+                   (mapcar (lambda (d) (cons (car d) (make-node :name (node-name *node*) :key :local
+                                                                :form (node-form *node*) :package *package*)))
+                           defs)))
+         (inside (append new *local-nodes*)))
+    (dolist (def defs)
+      (let ((node (cdr (assoc (car def) new :test #'equal)))
+            (*local-nodes* (if (eq (car form) 'labels) inside *local-nodes*)))
+        (when node (push node *nodes*))
+        (let ((*node* node) (*frames* (if node '() *frames*)))
+          (walk-lambda `(lambda ,@(cdr def)) env))))
+    (let ((*local-nodes* inside))
+      (walk-body (nth-value 1 (parse-declares (cddr form))) env))))
+
+(defun walk-handler-case (form env)
+  "Its expansion hides which conditions are caught, so read the form itself."
+  (destructuring-bind (expression &rest clauses) (cdr form)
+    (let* ((no-error (find :no-error clauses :key #'car))
+           (clauses (remove :no-error clauses :key #'car))
+           (made (mapcar (lambda (c) (make-clause :spec (car c))) clauses))
+           (ty (let ((*frames* (cons made *frames*)) (*exit-env* nil)) (walk expression env))))
+      (when no-error (setf ty (walk-lambda `(lambda ,@(cdr no-error)) env)))
+      (loop for (spec ll . body) in clauses for clause in made
+            do (multiple-value-bind (decls body) (parse-declares body)
+                 (let* ((var (car ll))
+                        (*condition-vars* (if var (acons var clause *condition-vars*) *condition-vars*))
+                        (*exit-env* nil))
+                   (setf ty (join ty (walk-body body (if var
+                                                         (bind env var (or (cdr (assoc var decls))
+                                                                           (safe-ct spec)
+                                                                           (dyn +t+ (because "~a isn't a type the image knows yet" spec))))
+                                                         env)))))))
+      ty)))
+
+(defun walk-handler-bind (form env)
+  "A handler that returns has declined, so only one that always leaves counts."
+  (destructuring-bind (bindings &rest body) (cdr form)
+    (let ((made (mapcar (lambda (b) (make-clause :spec (first b) :catches nil)) bindings)))
+      (prog1 (let ((*frames* (cons made *frames*))) (walk-body body env))
+        (loop for (nil handler) in bindings for clause in made
+              for lam = (cond ((and (consp handler) (eq (car handler) 'lambda)) handler)
+                              ((and (consp handler) (eq (car handler) 'function)
+                                    (consp (second handler)) (eq (car (second handler)) 'lambda))
+                               (second handler)))
+              do (let ((*exit-env* nil))
+                   (setf (clause-catches clause)
+                         (if lam
+                             (let ((*handler-body* t)
+                                   (*condition-vars* (acons (car (second lam)) clause *condition-vars*)))
+                               (never-returns-p (walk-lambda lam env)))
+                             (let* ((name (and (consp handler) (member (car handler) '(function quote))
+                                               (second handler)))
+                                    (sig (and name (signature-of name))))
+                               (when name (note-call name '()))
+                               (unless name (walk handler env))
+                               (and sig (never-returns-p (sig-returns sig))))))))))))
+
+(defun walk-restart-case (form env)
+  "Walked as written: the expansion of (restart-case (error 'foo) ...) no
+longer shows FOO."
+  (let ((ty (let ((*exit-env* nil)
+                  (*frames* (cons (make-restart-frame
+                                   :restarts (loop for (name ll) in (cddr form)
+                                                   when name
+                                                     collect (cons name (or (position-if (lambda (p) (member p lambda-list-keywords)) ll)
+                                                                            (length ll)))))
+                                  *frames*)))
+              (walk (second form) env))))
+    (dolist (c (cddr form) ty)
+      (let ((*exit-env* nil))
+        (setf ty (join ty (walk-lambda
+                           `(lambda ,(second c)
+                              ,@(loop for rest = (cddr c) then (cddr rest)
+                                      while (member (car rest) '(:report :interactive :test))
+                                      finally (return rest)))
+                           env)))))))
+
+;;; Solving
+
+(defun run-frames (conds frames)
+  "The CONDS that get past FRAMES, with the restarts they pick up on the way.
+Second value: did a clause catch a new one?"
+  (let ((changed nil))
+    (flet ((run (c)
+             (dolist (frame frames c)
+               (if (restart-frame-p frame)
+                   (setf c (copy-signalled c)
+                         (signalled-restarts c) (union (signalled-restarts c) (restart-frame-restarts frame)
+                                                       :key #'car))
+                   (let ((clause (find-if (lambda (cl)
+                                            (condition-subtype-p (signalled-name c) (clause-spec cl)))
+                                          frame)))
+                     (when clause
+                       (unless (find (signalled-name c) (clause-caught clause) :key #'signalled-name)
+                         (setf changed t)
+                         ;; Signalled again, its old restarts are gone.
+                         (let ((c (copy-signalled c)))
+                           (setf (signalled-restarts c) '())
+                           (push c (clause-caught clause))))
+                       (when (clause-catches clause) (return nil))))))))
+      (values (remove nil (mapcar #'run conds)) changed))))
+
+(defvar *guess-rethrown* t
+  "Take a handler variable nothing known reaches to be its clause's type?")
+
+(defun event-conditions (event defined)
+  "What EVENT signals, before any handler. DEFINED: name -> nodes."
+  (let ((what (event-what event)))
+    (ecase (event-kind event)
+      (:condition (list what))
+      (:local (node-out what))
+      (:rethrow
+       (or (clause-caught what)
+           ;; Nothing known reaches the clause: all we have is its type.
+           (and *guess-rethrown*
+                (symbolp (clause-spec what)) (not (eq (clause-spec what) t))
+                (list (make-signalled :name (clause-spec what) :seriousp t)))))
+      (:call
+       (destructuring-bind (name . args) what
+         (or (known-signals name args)
+             (multiple-value-bind (nodes here) (gethash name defined)
+               (if here
+                   (loop for n in nodes append (node-out n))
+                   (loop for (nil . conds) in (gethash name *seen-signals*) append conds)))))))))
+
+(defun solve-signals (nodes &key summarize)
+  "Fill in NODE-OUT of all NODES. Everything only grows, so this ends.
+With SUMMARIZE, later checks see only the SUMMARIZE-SIGNALS of each function."
+  (let ((defined (make-hash-table :test 'equal)))
+    (dolist (n nodes)
+      (unless (eq (node-key n) :local) (push n (gethash (node-name n) defined))))
+    ;; Guess what a handler signals again only once it's settled what it can get.
+    (dolist (*guess-rethrown* '(nil t))
+      (loop for again = nil
+            do (dolist (n nodes)
+                 (dolist (e (reverse (node-events n)))
+                   (multiple-value-bind (conds changed)
+                       (run-frames (event-conditions e defined) (event-frames e))
+                     (when changed (setf again t))
+                     (dolist (c conds)
+                       (multiple-value-bind (out new) (merge-signalled c (node-out n))
+                         (when new (setf again t (node-out n) out)))))))
+            while again))
+    ;; What the image keeps for other buffers. A name only this check knows
+    ;; is in a package about to be deleted, so leave those out.
+    (flet ((durable-p (name)
+             (let* ((s (if (consp name) (second name) name)) (p (and (symbolp s) (symbol-package s))))
+               (and p (not (search "SLYNK-FLYMAKE-SCRATCH-" (package-name p)))))))
+      (maphash (lambda (name ns)
+                 (when (durable-p name)
+                   (dolist (n ns)
+                     (let ((entry (assoc (node-key n) (gethash name *seen-signals*) :test #'equal))
+                           (conds (loop for c in (node-out n)
+                                        when (durable-p (signalled-name c))
+                                          collect (let ((c (copy-signalled c)))
+                                                    (unless (durable-p (signalled-origin c))
+                                                      (setf (signalled-origin c) nil))
+                                                    (setf (signalled-restarts c)
+                                                          (remove-if-not #'durable-p (signalled-restarts c)
+                                                                         :key #'car))
+                                                    c))))
+                       (when summarize
+                         (setf conds
+                               (loop for s in (summarize-signals (mapcar #'signalled-name conds))
+                                     for from = (or (find s conds :key #'signalled-name)
+                                                    (find s conds :key (lambda (c) (summary-condition
+                                                                                    (signalled-name c)))))
+                                     collect (make-signalled :name s :seriousp (signalled-seriousp from)
+                                                             :origin (signalled-origin from)
+                                                             :restarts
+                                                             (let ((all '()))
+                                                               (dolist (c conds all)
+                                                                 (when (or (eq s (summary-condition (signalled-name c)))
+                                                                           (and (not (eq s 'error))
+                                                                                (condition-subtype-p (signalled-name c) s)))
+                                                                   (setf all (union all (signalled-restarts c)
+                                                                                    :key #'car)))))))))
+                       (if entry
+                           (setf (cdr entry) conds)
+                           (push (cons (node-key n) conds) (gethash name *seen-signals*)))))))
+               defined))
+    defined))
+
+(defun specific-first (conds)
+  "CONDS with no condition after one of its supertypes, as HANDLER-CASE clauses must be."
+  (let ((left (sort (copy-list conds) #'string< :key (lambda (c) (symbol-name (signalled-name c)))))
+        (out '()))
+    (loop while left
+          do (let ((next (or (find-if (lambda (c)
+                                        (notany (lambda (d)
+                                                  (and (not (eq c d))
+                                                       (condition-subtype-p (signalled-name d) (signalled-name c))))
+                                                left))
+                                      left)
+                             (first left))))
+               (push next out)
+               (setf left (remove next left))))
+    (nreverse out)))
+
+(defun name-string (name)
+  (let ((*print-case* :downcase) (*print-pretty* nil)) (prin1-to-string name)))
+
+(defun likely-first (conds node)
+  "CONDS for showing to a person: those of the libraries NODE itself calls
+before those from deeper down, and plain ERROR last."
+  (let ((called (remove-duplicates
+                 (loop for e in (node-events node)
+                       for name = (and (eq (event-kind e) :call) (car (event-what e)))
+                       ;; Nearly everything calls something in CL.
+                       when (and name (symbolp name) (not (eq (symbol-package name) (find-package :cl))))
+                         collect (library-name name))
+                 :test #'string=)))
+    (stable-sort (copy-list conds) #'<
+                 :key (lambda (c)
+                        (let ((name (signalled-name c)))
+                          (cond ((eq name 'error) 2)
+                                ((or (member (library-name name) called :test #'string=)
+                                     (equal (library-name name) "this buffer"))
+                                 0)
+                                (t 1)))))))
+
+(defun name-some (strings limit)
+  "STRINGS with commas between, those after the first LIMIT as a count."
+  (format nil "~{~a~^, ~}~@[ +~d~]" (subseq strings 0 (min limit (length strings)))
+          (and (> (length strings) limit) (- (length strings) limit))))
+
+(defun signal-reports (nodes defined range-fn text boundaries)
+  "Returns (values sites hints). A site is (start end KIND conditions message ranks
+restarts),
+one per form that lets conditions out of its function, KIND being :BOUNDARY
+for an error in a function named in BOUNDARIES, else :CALL. RANKS go with the
+conditions: a condition ranks before its supertypes, in the whole buffer. So do
+RESTARTS: for each condition, a list of (restart arguments-needed)."
+  (let ((sites (make-hash-table :test 'equal)) (out '()) (hints '()))
+    (dolist (n nodes)
+      (let ((*package* (node-package n)))
+        (dolist (e (node-events n))
+          (let* ((conds (run-frames (event-conditions e defined) (event-frames e)))
+                 (range (and conds (event-form e)
+                             (ignore-errors (form-range (event-form e) nil range-fn text)))))
+            (when range
+              (let ((site (or (gethash range sites)
+                              (setf (gethash range sites) (list n '())))))
+                (when (eq (event-kind e) :call)
+                  ;; "(from read)" says nothing at a call of READ
+                  (setf conds (mapcar (lambda (c)
+                                        (let ((c (copy-signalled c)))
+                                          (when (equal (signalled-origin c) (car (event-what e)))
+                                            (setf (signalled-origin c) nil))
+                                          c))
+                                      conds)))
+                (setf (second site)
+                      (merge-all-signalled conds (second site)))))))
+        (when (and (node-out n) (not (eq (node-key n) :local)) (consp (node-form n)))
+          (let* ((form (node-form n))
+                 (range (funcall range-fn form))
+                 (ll (find-if #'listp (cddr form)))
+                 (llr (and (consp ll) (funcall range-fn ll)))
+                 (pos (cond (llr (cdr llr))
+                            (range (let ((p (search "()" text :start2 (car range) :end2 (cdr range))))
+                                     (and p (+ p 2)))))))
+            (when (and pos (member (car form) '(defun defmethod)))
+              (push (list pos :signals
+                          (name-some (mapcar (lambda (c) (name-string (signalled-name c)))
+                                             (likely-first (specific-first (node-out n)) n))
+                                     ;; The line has other hints to hold too.
+                                     1))
+                    hints))))))
+    (let ((order (mapcar #'signalled-name
+                         (specific-first
+                          (remove-duplicates (loop for site being the hash-values of sites
+                                                   append (second site))
+                                             :key #'signalled-name)))))
+     (maphash
+     (lambda (range site)
+       (destructuring-bind (n conds) site
+         (let* ((*package* (node-package n))
+                (conds (specific-first conds))
+                (serious (remove-if-not #'signalled-seriousp conds))
+                (name (node-name n))
+                (boundary (and serious (not (eq (node-key n) :local))
+                               (member (if (consp name) (second name) name) boundaries :test #'string-equal))))
+           (flet ((describe-them (cs)
+                    (name-some
+                            (mapcar (lambda (c)
+                                      (let ((from (signalled-origin c)))
+                                        (format nil "~a~@[ (from ~a)~]" (name-string (signalled-name c))
+                                                (and from (not (equal from name)) (name-string from)))))
+                                    (likely-first cs n))
+                            4)))
+             (push (list (car range) (cdr range) (if boundary :boundary :call)
+                         (mapcar (lambda (c) (name-string (signalled-name c))) conds)
+                         (if boundary
+                             (format nil "~a doesn't handle ~a" (name-string name) (describe-them serious))
+                             (format nil "can signal ~a" (describe-them conds)))
+                         (mapcar (lambda (c) (position (signalled-name c) order)) conds)
+                         (mapcar (lambda (c)
+                                   (loop for (restart . n) in (signalled-restarts c)
+                                         collect (list (name-string restart) n)))
+                                 conds))
+                   out)))))
+     sites))
+    (values (sort out #'< :key #'first) hints)))
+
 ;;; ------------------------------------------------------------------
 ;;; The walker. ENV is an alist of (var . (type . declared-type)).
 
@@ -376,11 +927,19 @@ only the TYPE-ERROR test, so untyped code and expansions stay quiet."
            (report :type-warning form "~a is ~a, which may not be ~a" what
                    (type-string actual) (type-string expected))))))
 
+(defmacro expanding (&body body)
+  "Run BODY, which expands macros, without the warnings they may signal.
+Nobody handles those here, so they would be printed at the REPL, again for
+each time a form is expanded.  The compiler reports the ones that matter;
+others are only about the placeholders of #. forms, which look the same to CASE."
+  `(let ((*macroexpand-hook* #'funcall))
+     (handler-bind ((warning #'muffle-warning)) ,@body)))
+
 (defun expand-1 (form)
-  (let ((*macroexpand-hook* #'funcall)) (macroexpand-1 form *macro-env*)))
+  (expanding (macroexpand-1 form *macro-env*)))
 
 (defun expand-all (form)
-  (let ((*macroexpand-hook* #'funcall)) (sb-cltl2:macroexpand-all form *macro-env*)))
+  (expanding (sb-cltl2:macroexpand-all form *macro-env*)))
 
 (defvar *mutated-cache* nil "BODY -> its assigned variables, for one check.")
 
@@ -545,10 +1104,6 @@ ECASE and friends make: a test of the temporary is a test of the variable.")
 (defvar *local-fns* '() "Names bound by FLET and LABELS around this form.")
 (defvar *blocks* '() "alist block-name -> list of result types")
 
-(defvar *exit-env* nil
-  "Set by an IF with a branch that never returns, like (unless x (error ...)):
-the environment that holds after it, for the rest of the body.")
-
 (defun never-returns-p (ty) (and (not (dyn-p ty)) (eq ty +nil+)))
 
 (defun walk-body (forms env)
@@ -603,7 +1158,11 @@ what it proved: after (unless x (return)), X is not NIL."
     ((quote) (sb-kernel:ctype-of (second form)))
     ((function)
      (let ((f (second form)))
-       (when (and (consp f) (eq (car f) 'lambda)) (walk-lambda f env))
+       (when (and (consp f) (eq (car f) 'lambda))
+         ;; Given to a function, it is taken to run there, inside the handlers
+         ;; around the call. Kept in a variable or returned, who knows.
+         (let ((*node* (and *callback* *node*)) (*callback* nil))
+           (walk-lambda f env)))
        (ct 'function)))
     ((if)
      (destructuring-bind (test then &optional else) (cdr form)
@@ -650,19 +1209,31 @@ what it proved: after (unless x (return)), X is not NIL."
     ((flet labels)
      ;; local functions: walked for errors, called as DYNAMIC
      (let ((*local-fns* (append (mapcar #'car (second form)) *local-fns*)))
-       (dolist (def (second form)) (walk-lambda `(lambda ,@(cdr def)) env))
-       (multiple-value-bind (d body) (parse-declares (cddr form))
-         (declare (ignore d)) (walk-body body env))))
-    ((macrolet symbol-macrolet)
-     ;; would need these in *MACRO-ENV*; checked as unknown for now
+       (walk-local-functions form env)))
+    ;; Checked as unknown for now; walked only for what they signal.
+    ((macrolet) (walk-macrolet form env)
+     (dyn +t+ (because "~a isn't followed yet" op)))
+    ((symbol-macrolet) (walk-symbol-macrolet form env)
      (dyn +t+ (because "~a isn't followed yet" op)))
     ((unwind-protect multiple-value-prog1)
      (prog1 (walk (second form) env) (walk-body (cddr form) env)))
-    ((catch throw multiple-value-call eval-when load-time-value progv)
+    ((multiple-value-call)
+     (mapc (lambda (a) (walk a env)) (cddr form))
+     ;; What MULTIPLE-VALUE-BIND expands to: its body is the function. Not
+     ;; type checked for now; walked only for what it signals.
+     (walk-quietly (lambda ()
+                     (let ((*callback* t))
+                       (walk (second form) env)
+                       (note-function-argument (second form)))))
+     (dyn +t+ (because "the checker doesn't follow the value of ~a" op)))
+    ((catch throw eval-when load-time-value progv)
      (mapc (lambda (a) (walk a env)) (cddr form))
      (dyn +t+ (because "the checker doesn't follow the value of ~a" op)))
     (t
-     (cond ((reveal-type-p op)
+     (cond ((eq op 'handler-case) (walk-handler-case form env))
+           ((eq op 'handler-bind) (walk-handler-bind form env))
+           ((eq op 'restart-case) (walk-restart-case form env))
+           ((reveal-type-p op)
             (let ((ty (walk (second form) env)))
               (report :type-note form "~a is ~a" (short (second form)) (type-string ty))
               ty))
@@ -768,7 +1339,15 @@ whether any of them allows other keys."
 
 (defun walk-call (name form env)
   (let* ((args (cdr form))
-         (types (mapcar (lambda (a) (walk a env)) args)))
+         (deferring (deferring-p name))
+         (types (mapcar (lambda (a)
+                          (let ((*callback* (and (not deferring) (function-form-p a))))
+                            (prog1 (walk a env)
+                              (when *callback* (note-function-argument a)))))
+                        args)))
+    (note-call name args)
+    (when (and *handler-body* (eq name 'invoke-restart))
+      (return-from walk-call +nil+))
     (when *where* (pushnew name *callees* :test #'equal))
     (when (member name *local-fns* :test #'equal)
       (return-from walk-call
@@ -910,17 +1489,21 @@ checker needs so that everyday code reads right."
 
 (defun signature-string (name sig returns)
   "The DECLAIM FTYPE you would write for NAME, with T for an argument of
-unknown type: (declaim (ftype (function (string &key (:start fixnum)) t) f))."
+unknown type: (declaim (ftype (function (string &key (:start fixnum)) t) f)).
+Second and third values: its argument types, in parentheses, and its result."
   (flet ((ty (x) (if (and (dyn-p x) (eq (base x) +t+)) "t" (hint-type x))))
-    (format nil "(declaim (ftype (function (~{~a~^ ~}) ~a) ~a))"
-            (append (mapcar #'ty (sig-required sig))
-                    (and (sig-optional sig) (cons "&optional" (mapcar #'ty (sig-optional sig))))
-                    (and (sig-rest sig) (not (sig-keyp sig)) (list "&rest" (ty (sig-rest sig))))
-                    (and (sig-keyp sig)
-                         (cons "&key" (mapcar (lambda (k) (format nil "(~(~s~) ~a)" (car k) (ty (cdr k))))
-                                              (sig-keys sig)))))
-            (ty returns)
-            (let ((*print-case* :downcase)) (prin1-to-string name)))))
+    (let ((arguments
+            (format nil "(~{~a~^ ~})"
+                    (append (mapcar #'ty (sig-required sig))
+                            (and (sig-optional sig) (cons "&optional" (mapcar #'ty (sig-optional sig))))
+                            (and (sig-rest sig) (not (sig-keyp sig)) (list "&rest" (ty (sig-rest sig))))
+                            (and (sig-keyp sig)
+                                 (cons "&key" (mapcar (lambda (k) (format nil "(~(~s~) ~a)" (car k) (ty (cdr k))))
+                                                      (sig-keys sig)))))))
+          (result (ty returns)))
+      (values (format nil "(declaim (ftype (function ~a ~a) ~a))" arguments result
+                      (let ((*print-case* :downcase)) (prin1-to-string name)))
+              arguments result))))
 
 (defun sig-equal (a b)
   (and a b
@@ -954,7 +1537,7 @@ unknown type: (declaim (ftype (function (string &key (:start fixnum)) t) f))."
                           e)
                         env))
                (*blocks* (acons (if (consp name) (second name) name) (list '()) '()))
-               (body-ty (walk-body rest env))
+               (body-ty (with-node (name nil form) (walk-body rest env)))
                (ret (reduce #'join (cdr (first *blocks*)) :initial-value body-ty)))
           (when ft
             (check-arg ret (from-values (sb-kernel:fun-type-returns ft))
@@ -968,7 +1551,7 @@ unknown type: (declaim (ftype (function (string &key (:start fixnum)) t) f))."
           (let ((new (lambda-list-sig ll decls ret)))
             ;; A DEFUN with its own DECLAIM FTYPE needs no lens line.
             (when (and *collect* (not ft))
-              (hint :signature form (signature-string name new ret)))
+              (apply #'hint :signature form (multiple-value-list (signature-string name new ret))))
             (setf (gethash name *sigs*) new
                   (gethash name *forms*) form)
             ;; record who calls whom, for re-checking later
@@ -1018,7 +1601,11 @@ callee signature changed, until nothing changes (mypy's trigger loop)."
                                           decls)
                          env))
             (*local-fns* (list* 'call-next-method 'next-method-p *local-fns*)))
-        (walk-body body env)))
+        (with-node (name (append quals (mapcar (lambda (p) (if (consp p) (second p) t))
+                                               (loop for p in ll until (member p lambda-list-keywords)
+                                                     collect p)))
+                    form)
+          (walk-body body env))))
     (reverse *diags*)))
 
 (defun check-defvar (form)
@@ -1066,9 +1653,28 @@ re-check of callers."
         ((member (car form) '(progn eval-when))
          (loop for f in (if (eq (car form) 'eval-when) (cddr form) (cdr form))
                append (check-form-1 f)))
-        (t (let ((*where* nil) (*diags* '()))
+        (t (when *recording* (note-macro-definitions form))
+           (let ((*where* nil) (*diags* '()))
              (walk form '())
              (reverse *diags*)))))
+
+(defun note-macro-definitions (form)
+  "Record the events of the functions a definer of the user's own makes, like
+(defun-careful f ...). For the events only: its types aren't checked."
+  (let ((op (car form)))
+    (when (and (symbolp op) (macro-function op *macro-env*)
+               (not (eq (symbol-package op) (find-package :cl)))
+               (not (member op *opaque-macros*)))
+      (let ((new (ignore-errors (expand-1 form))) (*collect* nil) (*hints* '()))
+        (when (and (consp new) (not (eq new form)))
+          (labels ((definitions (f)
+                     (when (consp f)
+                       (case (car f)
+                         ((defun defmethod) (ignore-errors (check-form-1 f)))
+                         ((progn locally) (mapc #'definitions (cdr f)))
+                         ((eval-when) (mapc #'definitions (cddr f)))
+                         (t (note-macro-definitions f))))))
+            (definitions new)))))))
 
 ;;; ------------------------------------------------------------------
 ;;; Buffers: the entry point for slynk-flymake
@@ -1123,12 +1729,14 @@ its spelling inside CONTEXT, else CONTEXT itself."
         outer)))
 
 (defun check-toplevels (items &key range-fn (text "") macro-env opaque-macros
-                                   (strict *strict*) collect)
+                                   (strict *strict*) collect boundaries)
   "Check a buffer's toplevel forms without running them.
 ITEMS: list of (FORM START END PACKAGE). RANGE-FN: cons -> (start . end) in
 TEXT, or NIL. Every DEFUN is checked against the others, so the order of
 definitions doesn't matter.
-Returns (values diagnostics hints): diagnostics are (start end severity
+BOUNDARIES: names, as strings, of functions that should handle every error.
+Returns (values diagnostics hints signals), signals as SIGNAL-REPORTS makes
+them: diagnostics are (start end severity
 message), hints are (position kind label) for inlay hints, with the
 variable's name after the label for :NARROW, and
 (start end :type label) for the type of each form."
@@ -1141,7 +1749,8 @@ variable's name after the label for :NARROW, and
         (*strict* strict) (*report-undefined* nil)
         (*macro-env* macro-env) (*opaque-macros* opaque-macros)
         (*mutated-cache* (make-hash-table :test 'eq))
-        (out '()) (hints '()))
+        (*nodes* '()) (*buffer-conditions* (make-hash-table :test 'eq))
+        (out '()) (hints '()) (sites '()))
     ;; The reader's source map knows every cons the user wrote.
     (dolist (it items)
       (labels ((walk (f) (when (and (consp f) (not (gethash f *user-conses*)))
@@ -1161,6 +1770,7 @@ variable's name after the label for :NARROW, and
                      (handler-case (setf diags (append diags (check-form-1 form)))
                        (error () nil)))))
                (values diags *hints*))))
+      (dolist (it items) (ignore-errors (note-conditions (first it))))
       ;; Declaims first, then settle the inferred signatures (a function's
       ;; result can depend on one defined further down), then the real pass.
       (dolist (it items)
@@ -1173,15 +1783,218 @@ variable's name after the label for :NARROW, and
             until (and before
                        (= (length before) (hash-table-count *sigs*))
                        (every (lambda (e) (sig-equal (cdr e) (gethash (car e) *sigs*))) before)))
-      (multiple-value-bind (diags raw-hints) (run collect)
+      (multiple-value-bind (diags raw-hints) (let ((*recording* t)) (run collect))
         (dolist (d diags)
           (let ((r (ignore-errors (form-range (diag-form d) (diag-context d) range-fn text))))
             (when r
               (push (list (car r) (cdr r) (diag-severity d) (diag-message d)) out))))
         (dolist (h raw-hints)
           (let ((e (ignore-errors (hint-entry h range-fn text))))
-            (when e (push e hints))))))
-    (values (nreverse out) hints)))
+            (when e (push e hints)))))
+      (setf *unknown-callees*
+            (remove-duplicates
+             (loop for n in *nodes*
+                   append (loop for e in (node-events n)
+                                for name = (and (eq (event-kind e) :call) (car (event-what e)))
+                                when (and name (symbolp name) (fboundp* name)
+                                          (not (macro-function name)) (not (special-operator-p name))
+                                          (not (nth-value 1 (gethash name *seen-signals*)))
+                                          (null (known-signals name '())))
+                                  collect name))))
+      ;; A bug here must not cost you the type checker's answers.
+      (ignore-errors
+       (multiple-value-bind (found signal-hints)
+           (signal-reports *nodes* (solve-signals *nodes*) range-fn text boundaries)
+         (setf sites found)
+         (when collect (setf hints (append hints signal-hints))))))
+    (values (nreverse out) hints sites)))
+
+;;; Libraries. A loaded library's macros, packages and types are all in the
+;;; image, so its source files are enough: nothing is compiled or loaded again.
+
+(defun note-conditions (form)
+  "Remember where FORM's DEFINE-CONDITIONs are in the hierarchy."
+  (when (consp form)
+    (case (car form)
+      (define-condition (setf (gethash (second form) *buffer-conditions*)
+                              (or (third form) '(condition))))
+      ((progn eval-when) (mapc #'note-conditions (cdr form))))))
+
+(defun scan-toplevels (items &key opaque-macros)
+  "Work out what the functions defined by ITEMS, (FORM START END PACKAGE) as
+for CHECK-TOPLEVELS, can signal, and keep it for later checks. ITEMS can come
+from many files: all are solved together, so their order doesn't matter.
+Returns how many functions there were, and how many can signal something."
+  (let ((*sigs* (make-hash-table :test 'equal)) (*forms* (make-hash-table :test 'equal))
+        (*deps* (make-hash-table :test 'equal)) (*local-ftypes* (make-hash-table :test 'equal))
+        (*local-vartypes* (make-hash-table :test 'eq)) (*user-conses* (make-hash-table :test 'eq))
+        (*strict* nil) (*report-undefined* nil) (*macro-env* nil) (*opaque-macros* opaque-macros)
+        (*mutated-cache* (make-hash-table :test 'eq))
+        ;; Only affects types, and finding it out is most of a check's time.
+        (*toplevel-mutated* '())
+        (*nodes* '()) (*buffer-conditions* (make-hash-table :test 'eq)) (*recording* t)
+        (*collect* nil) (*hints* '()) (*diags* '()))
+    (dolist (it items)
+      (let ((*package* (fourth it)))
+        (handler-case (check-form-1 (first it)) (error () nil))))
+    (solve-signals *nodes* :summarize t)
+    (let ((functions (remove :local *nodes* :key #'node-key)))
+      (values (length functions) (count-if #'node-out functions)))))
+
+(defun unknown-callees ()
+  "Functions of other packages that this check found called, about which
+nothing is known. For slynk-flymake, inside CHECK-TOPLEVELS's caller."
+  *unknown-callees*)
+
+(defun signals-of (name)
+  "What the function NAME is known to signal: a list of condition names."
+  (remove-duplicates
+   (mapcar #'signalled-name
+           (or (known-signals name '())
+               (loop for (nil . conds) in (gethash name *seen-signals*) append conds)))))
+
+(defun summary-condition (name)
+  "What a caller would handle for the condition NAME out of a library: its
+most general ancestor that its library exports, and ERROR for one that is
+internal or says only that something went wrong."
+  (flet ((public-p (s)
+           (eq (nth-value 1 (find-symbol (symbol-name s) (symbol-package s))) :external)))
+    (let* ((class (find-class name nil)) (home (symbol-package name)) (cl (find-package :cl)))
+      (cond ((or (null class) (null home)) name)
+            ((eq home cl)
+             (if (member name '(simple-error type-error simple-type-error program-error
+                                control-error cell-error unbound-variable undefined-function
+                                unbound-slot))
+                 'error
+                 name))
+            (t (sb-mop:finalize-inheritance class)
+               (let ((ancestors (remove-if-not
+                                 (lambda (s) (and (eq (symbol-package s) home) (public-p s)
+                                                  (subtypep s 'serious-condition)))
+                                 (mapcar #'class-name (sb-mop:class-precedence-list class)))))
+                 (cond (ancestors
+                        (find-if (lambda (a) (every (lambda (b) (subtypep b a)) ancestors)) ancestors
+                                 :from-end t))
+                       ((subtypep name 'error) 'error)
+                       (t name))))))))
+
+;;; The hierarchy, for choosing what to handle
+
+(defun symbol-named (string package)
+  "The existing symbol that STRING, \"name\", \"pkg:name\" or \"pkg::name\",
+names in PACKAGE, or NIL. Nothing is interned."
+  (let* ((colon (position #\: string))
+         (home (if colon (find-package (string-upcase (subseq string 0 colon))) package)))
+    (and home (values (find-symbol (string-upcase (string-left-trim ":" (subseq string (or colon 0))))
+                                   home)))))
+
+(defun library-name (symbol)
+  "A heading for the library SYMBOL is from: \"dexador\" for DEXADOR.ERROR."
+  (let ((package (and symbol (symbol-package symbol))))
+    (cond ((null package) "this buffer")
+          ((eq package (find-package :cl)) "Common Lisp")
+          (t (let ((name (string-downcase (package-name package))))
+               (subseq name 0 (position-if (lambda (c) (find c "./")) name)))))))
+
+(defun condition-children (name)
+  "The conditions directly below NAME, leaving out internal ones but not what
+is below those."
+  (let ((class (find-class name nil)))
+    (when class
+      (sort (remove-duplicates
+             (loop for sub in (sb-mop:class-direct-subclasses class)
+                   for s = (class-name sub)
+                   when (and s (symbol-package s))
+                     append (if (eq :external (nth-value 1 (find-symbol (symbol-name s) (symbol-package s))))
+                                (list s)
+                                (condition-children s))))
+            #'string<))))
+
+(defun condition-tree (names package operators)
+  "What there is to choose from when code can signal NAMES, strings as
+printed in PACKAGE: each and the conditions below it, as a list of
+(name depth lastp library parent documentation specificity), every parent
+followed by its children, by library. The library of the functions named by
+OPERATORS, what the code calls, comes first and CL last. Of any two related
+conditions the more specific has the greater SPECIFICITY."
+  (let* ((*package* package) (called (mapcar (lambda (o) (library-name (symbol-named o package)))
+                                             operators))
+         (packages (remove nil (mapcar (lambda (o) (let ((s (symbol-named o package)))
+                                                     (and s (symbol-package s))))
+                                       operators)))
+         (rows '()) (seen '())
+         (roots (loop for string in names for i from 0
+                      for symbol = (symbol-named string package)
+                      for class = (and symbol (find-class symbol nil))
+                      collect (list string (and class symbol) i))))
+    (labels ((doc (class)
+               (let ((d (and class (ignore-errors (documentation class t)))))
+                 (and d (string-trim " " (subseq d 0 (position #\Newline d))))))
+             (row (string symbol depth lastp library parent specificity)
+               (push (list string depth lastp library parent
+                           (doc (and symbol (find-class symbol))) specificity)
+                     rows))
+             (short (symbol)
+               ;; As the library called exports it: DEXADOR:HTTP-REQUEST-FAILED
+               ;; rather than DEXADOR.ERROR:HTTP-REQUEST-FAILED.
+               (let ((p (find-if (lambda (p)
+                                   (multiple-value-bind (s status) (find-symbol (symbol-name symbol) p)
+                                     (and (eq s symbol) (eq status :external))))
+                                 packages)))
+                 (if (and p (not (eq symbol (find-symbol (symbol-name symbol) package))))
+                     (string-downcase (format nil "~a:~a" (package-name p) (symbol-name symbol)))
+                     (name-string symbol))))
+             (specificity (symbol)
+               (let ((class (find-class symbol)))
+                 (sb-mop:finalize-inheritance class)
+                 (length (sb-mop:class-precedence-list class))))
+             (add (symbol depth lastp library parent)
+               (unless (member symbol seen)
+                 (push symbol seen)
+                 (row (short symbol) symbol depth lastp library parent (specificity symbol))
+                 ;; Every library's conditions are below CL's.
+                 (unless (eq (symbol-package symbol) (find-package :cl))
+                   (loop for (child . more) on (remove-if (lambda (c) (member c seen))
+                                                          (condition-children symbol))
+                         do (add child (1+ depth) (null more) library (short symbol))))))
+             (place (root)
+               (let ((library (library-name (second root))))
+                 (cond ((equal library "this buffer") 0)
+                       ((member library called :test #'string=) 1)
+                       ((eq (second root) 'error) 4)
+                       ((equal library "Common Lisp") 3)
+                       (t 2)))))
+      ;; A root below another root belongs in that one's tree.
+      (setf roots (remove-if (lambda (r)
+                               (and (second r)
+                                    (some (lambda (o)
+                                            (and (second o) (not (eq (second o) (second r)))
+                                                 (not (eq (symbol-package (second o)) (find-package :cl)))
+                                                 (subtypep (second r) (second o))))
+                                          roots)))
+                             roots)
+            roots (stable-sort (sort roots #'string<
+                                     :key (lambda (r) (concatenate 'string (library-name (second r)) " "
+                                                                   (first r))))
+                               #'< :key #'place))
+      (dolist (r roots)
+        (destructuring-bind (string symbol i) r
+          (if symbol
+              (add symbol 0 t (library-name symbol) nil)
+              ;; Only the buffer defines it so far. NAMES come most specific
+              ;; first, and nothing in the image can be below it.
+              (row string nil 0 t "this buffer" nil (- 10000 i))))))
+    (nreverse rows)))
+
+(defun summarize-signals (names)
+  "NAMES as SUMMARY-CONDITIONs, without any that another of them covers, but
+for ERROR and SERIOUS-CONDITION, which would cover everything."
+  (let ((all (remove-duplicates (remove nil (mapcar #'summary-condition names)))))
+    (remove-if (lambda (n)
+                 (some (lambda (m) (and (not (eq m n)) (not (member m '(error serious-condition condition)))
+                                        (ignore-errors (subtypep n m))))
+                       all))
+               all)))
 
 (defun hint-entry (h range-fn text)
   (destructuring-bind (kind form &rest data) h
@@ -1208,7 +2021,8 @@ variable's name after the label for :NARROW, and
                          ;; "declared": the DEFUN has a DECLAIM FTYPE saying it
                          (when pos (list* pos :return label (and declared (list "declared")))))))))
         ;; the whole signature, for a line above the DEFUN
-        (:signature (when r (list (car r) :signature (first data))))
+        ;; and its argument types and result apart, for a shorter line
+        (:signature (when r (list* (car r) :signature data)))
         ;; after a test: what it proves
         ;; after a test: (POS :narrow TYPE VAR)
         (:narrow (when r
