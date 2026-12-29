@@ -144,6 +144,66 @@ table, stands in for the user."
       (should (= 3 (cl-count :hole (plist-get again :diagnostics) :key (lambda (d) (nth 2 d)))))
       (should-not (assoc "main" (sly-flymake-signals-test--signals again))))))
 
+(ert-deftest sly-flymake-signals-test-wrap-definition ()
+  "On a DEFUN the body is wrapped, never the DEFUN."
+  (let ((text "\
+(defun f (p &key (n 1))
+  \"Doc.\"
+  (declare (ignorable n))
+  ;; note
+  (print p)
+  (open p))")
+        (want "\
+(defun f (p &key (n 1))
+  \"Doc.\"
+  (declare (ignorable n))
+  ;; note
+  (handler-case
+      (progn
+        (print p)
+        (open p))
+    (file-error (e)
+      _)))"))
+    ;; Selected as a whole, or with point at its start or on its name.
+    (dolist (how '(region start name))
+      (sly-flymake-signals-test--checked text
+        (goto-char (if (eq how 'name) 8 1))
+        (when (eq how 'region)
+          (transient-mark-mode 1)
+          (push-mark (point-max) t t))
+        (sly-flymake-signals-test--answering #'error (sly-flymake-wrap-handler-case))
+        (ert-info ((symbol-name how)) (should (equal want (buffer-string))))))))
+
+(ert-deftest sly-flymake-signals-test-body ()
+  (pcase-dolist
+      (`(,text ,body)
+       '(("(defun f (x) (g x))" "(g x)")
+         ("(defun (setf f) (v x) (g x) v)" "(g x) v")
+         ("(cl:defmethod f :around ((x t)) \"Doc\" (g x))" "(g x)")
+         ("(defun f () \"value\")" "\"value\"")
+         ("(defun f () (declare) (g) ; end\n)" "(g)")
+         ("(defun f ())" nil)
+         ("(defun f" nil)
+         ("(defmacro f (x) (g x))" nil)
+         ("(defstruct f a)" nil)))
+    (with-temp-buffer
+      (lisp-mode)
+      (insert text)
+      (ert-info (text)
+        (should (sly-flymake-signals--definition-p 1))
+        (should (equal body (when-let* ((b (sly-flymake-signals--body 1)))
+                              (apply #'buffer-substring b)))))))
+  (with-temp-buffer
+    (lisp-mode)
+    (insert "(deftest a (default x))")
+    (should (sly-flymake-signals--definition-p 1))
+    (should-not (sly-flymake-signals--definition-p 12))
+    ;; Nothing to wrap in it, so it says so rather than wrap it.
+    (setq sly-flymake--signals-tick (buffer-chars-modified-tick)
+          sly-flymake--signal-sites '((12 23 :call ("error") "m" (5) (nil))))
+    (should-error (sly-flymake-signals--wrap-site 1 (point-max)) :type 'user-error)
+    (should (equal 12 (car (sly-flymake-signals--wrap-site 14 14))))))
+
 (ert-deftest sly-flymake-signals-test-wrap-order ()
   "A supertype's clause goes after its subtypes', or they'd never run."
   (sly-flymake-signals-test--checked

@@ -96,6 +96,73 @@ otherwise everything inside the region.  Nil if nothing known does."
     (goto-char beg)
     (and (ignore-errors (forward-sexp) t) (= (point) end))))
 
+;; A definition can't go inside a handler: that would guard defining the
+;; function, not calling it.  Its body can.
+
+(defun sly-flymake-signals--definition-p (pos)
+  "Does a definition start at POS?"
+  (save-excursion
+    (goto-char pos)
+    (let ((case-fold-search t))
+      (or (looking-at-p (concat "(\\(?:[^][ \t\n():\"]+::?\\)?"
+                                "def\\(?:un\\|method\\|macro\\|generic\\|var\\|parameter\\|constant\\|struct"
+                                "\\|class\\|type\\|setf\\|package\\|ine-[^ \t\n()]+\\)[ \t\n()]"))
+          ;; Someone's own, like DEFTEST; further in it could be a function.
+          (and (zerop (car (syntax-ppss pos)))
+               (looking-at-p "(\\(?:[^][ \t\n():\"]+::?\\)?def"))))))
+
+(defun sly-flymake-signals--body (pos)
+  "The bounds (BEG END) of the forms in the body of the definition at POS.
+They start after the docstring and declarations.  Nil for a definition other
+than a DEFUN or DEFMETHOD, or without a body."
+  (save-excursion
+    (goto-char pos)
+    (when (let ((case-fold-search t))
+            (looking-at "(\\(?:cl:\\)?\\(?:defun\\|\\(defmethod\\)\\)[ \t\n]"))
+      (let ((method (match-beginning 1))
+            (next (lambda () (forward-comment (buffer-size)) (not (memq (char-after) '(?\) nil)))))
+            beg end)
+        (ignore-errors
+          (down-list) (forward-sexp 2)  ; the operator and the name
+          (funcall next)
+          (when method                  ; qualifiers
+            (while (not (eq (char-after) ?\()) (forward-sexp) (funcall next)))
+          (forward-sexp)                ; the lambda list
+          (while (and (funcall next)
+                      (or (looking-at-p "(\\(?:cl:\\)?declare[ \t\n()]")
+                          ;; A string that comes last is the value.
+                          (and (eq (char-after) ?\")
+                               (save-excursion (forward-sexp) (funcall next)))))
+            (forward-sexp))
+          (setq beg (point))
+          (while (funcall next) (forward-sexp) (setq end (point))))
+        (and end (list beg end))))))
+
+(defun sly-flymake-signals--header-at (pos)
+  "Where the DEFUN or DEFMETHOD starts whose part before the body has POS."
+  (save-excursion
+    (let* ((starts (append (nth 9 (syntax-ppss pos))
+                           (and (eq (char-after pos) ?\() (list pos))))
+           (start (cl-find-if #'sly-flymake-signals--definition-p starts :from-end t))
+           (body (and start (sly-flymake-signals--body start))))
+      (and body (< pos (car body)) start))))
+
+(defun sly-flymake-signals--wrap-site (beg end)
+  "What to wrap for BEG and END: as `sly-flymake-signals--site', but the body
+where that is a definition, or BEG = END is in the part before its body.
+An error for a definition that has no body to wrap."
+  (let* ((site (sly-flymake-signals--site beg end))
+         (definition (cond ((and site (sly-flymake-signals--definition-p (car site))) (car site))
+                           ((and (null site) (= beg end)) (sly-flymake-signals--header-at beg))))
+         (body (and definition (sly-flymake-signals--body definition))))
+    (cond (body (or (apply #'sly-flymake-signals--site body)
+                    ;; Known only of the definition as a whole.
+                    (and site (append body (nthcdr 2 site)))))
+          (definition (user-error "This would wrap the definition itself; go to a form inside it"))
+          ((and site (not (sly-flymake-signals--one-form-p (nth 0 site) (nth 1 site))))
+           (user-error "Select exactly one form"))
+          (t site))))
+
 (defun sly-flymake-signals--indented (beg end by)
   "The text from BEG to END with its lines after the first BY columns further
 right, except those that start inside a string."
@@ -150,7 +217,12 @@ restart isn't there, since not every way to signal it need offer one."
       (goto-char beg)
       (let ((pad (make-string (current-column) ?\s)))
         (list beg end
-              (concat "(handler-case\n" pad "    " (sly-flymake-signals--indented beg end 4)
+              (concat "(handler-case\n" pad "    "
+                      ;; It takes one form; a body can have more.
+                      (if (sly-flymake-signals--one-form-p beg end)
+                          (sly-flymake-signals--indented beg end 4)
+                        (concat "(progn\n" pad "      "
+                                (sly-flymake-signals--indented beg end 6) ")"))
                       (mapconcat (lambda (c) (format "\n%s  (%s (e)\n%s    _)" pad c pad)) conditions "")
                       ")"))))))
 
@@ -266,12 +338,11 @@ holding only those.  It doesn't ask when there is only one."
 (defun sly-flymake-wrap-handler-case ()
   "Wrap the form at point, or the region, in a HANDLER-CASE.
 Asks which of the conditions known to come out of it to handle.  A clause's
-body is `_', a typed hole for you to fill in."
+body is `_', a typed hole for you to fill in.
+For a whole DEFUN or DEFMETHOD, or point before its body, wrap the body."
   (interactive "*")
-  (let ((site (apply #'sly-flymake-signals--site (sly-flymake-signals--bounds))))
+  (let ((site (apply #'sly-flymake-signals--wrap-site (sly-flymake-signals--bounds))))
     (unless site (user-error "No condition known to come out of here"))
-    (unless (sly-flymake-signals--one-form-p (nth 0 site) (nth 1 site))
-      (user-error "Select exactly one form"))
     (sly-flymake-signals--choose site #'sly-flymake-signals--wrap)))
 
 ;;;; Restarts
@@ -312,14 +383,13 @@ CONDITION...), those for the most conditions first."
   "Make the form at point, or the region, recover by itself with a restart.
 Asks which of the restarts set up by the code it calls to use, then for which
 conditions.  Unlike a HANDLER-CASE this doesn't unwind: the code that failed
-carries on, or tries again (at most `sly-flymake-signals-retries' times)."
+carries on, or tries again (at most `sly-flymake-signals-retries' times).
+For a whole DEFUN or DEFMETHOD, or point before its body, wrap the body."
   (interactive "*")
-  (let* ((site (or (apply #'sly-flymake-signals--site (sly-flymake-signals--bounds))
+  (let* ((site (or (apply #'sly-flymake-signals--wrap-site (sly-flymake-signals--bounds))
                    (user-error "No condition known to come out of here")))
          (restarts (or (sly-flymake-signals--restarts site)
                        (user-error "No restart known for what comes out of here"))))
-    (unless (sly-flymake-signals--one-form-p (nth 0 site) (nth 1 site))
-      (user-error "Select exactly one form"))
     (let ((restart (sly-flymake-signals--read-restart restarts)))
       (sly-flymake-signals--choose
        (sly-flymake-signals--for-restart site restart)
@@ -369,8 +439,8 @@ carries on, or tries again (at most `sly-flymake-signals-retries' times)."
           ;; refactor.el often passes the bounds of a word or diagnostic.
           (let ((site (ignore-errors
                         (or (and (< beg end) (sly-flymake-signals--one-form-p beg end)
-                                 (sly-flymake-signals--site beg end))
-                            (sly-flymake-signals--site beg beg)))))
+                                 (sly-flymake-signals--wrap-site beg end))
+                            (sly-flymake-signals--wrap-site beg beg)))))
             (when site
               (cons (make-instance 'refactor-action
                                    :title (if (cdr (nth 2 site))
