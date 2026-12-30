@@ -142,6 +142,15 @@ SLY's REPL, or from a buffer) can change it.  nil leaves that to the next
 edit.  Compiling a file or a function always rechecks."
   :type 'boolean)
 
+(defcustom sly-flymake-portable-directory nil
+  "Root of a cl-types checkout, the portable type checker, or nil.
+When set, a Lisp other than SBCL is checked with cl-types, and so is an
+SBCL whose own check fails.  Its replies have the same shape, so the
+diagnostics, hints and signal commands all work.  cl-types needs
+alexandria, closer-mop, eclector and ctype, which its load.lisp gets
+through Quicklisp when the Lisp has it, else through ASDF."
+  :type '(choice (const :tag "SBCL only" nil) directory))
+
 (defcustom sly-flymake-fasl-directory t
   "Where the Lisp compiles its side to, so it loads fast in a new image.
 t means ~/.cache/sly-flymake/ in the Lisp's home directory.  A string is
@@ -290,18 +299,50 @@ See `sly-cl-forms-load-form', also for AFTER; the fasl goes to
 `sly-flymake-fasl-directory'."
   (sly-cl-forms-load-form file package (sly-flymake--connection) sly-flymake-fasl-directory after))
 
+(defconst sly-flymake--portable-functions
+  '(("CHECK-BUFFER" . "CHECK-BUFFER") ("SCAN-SYSTEM" . "SCAN-SYSTEM"))
+  "slynk-flymake functions that slynk-cl-types answers too, and its names for them.")
+
+(defun sly-flymake--portable-call (function args)
+  "A form that loads cl-types if needed and answers FUNCTION with it, or nil
+when `sly-flymake-portable-directory' is unset or cl-types has no such function."
+  (let ((name (cdr (assoc function sly-flymake--portable-functions))))
+    (when (and sly-flymake-portable-directory name)
+      (let ((root (file-name-as-directory (expand-file-name sly-flymake-portable-directory))))
+        `(cl:progn
+          (cl:unless (cl:find-package "CL-TYPES")
+            (cl:load ,(sly-flymake--lisp-filename (concat root "load.lisp"))))
+          (cl:unless (cl:find-package "SLYNK-CL-TYPES")
+            (cl:load ,(sly-flymake--lisp-filename (concat root "slynk/slynk-cl-types.lisp"))))
+          (cl:funcall (cl:find-symbol ,name "SLYNK-CL-TYPES") ,@args))))))
+
+(defun sly-flymake--or-portable (form portable)
+  "FORM, or when it comes back (:failed ...) and PORTABLE is a form, PORTABLE."
+  (if (null portable)
+      form
+    (sly-cl-forms-call
+     '(lambda (result fallback)
+        (if (and (consp result) (eq (car result) :failed)) (funcall fallback) result))
+     form `(cl:lambda cl:nil ,portable))))
+
 (defun sly-flymake--remote-call (function &rest args)
   "Return a form that loads the Lisp side if needed, then calls FUNCTION.
 FUNCTION (a string) names a function in slynk-flymake; ARGS are its arguments.
 Failures come back as (:failed MESSAGE), so a failed call never opens the
 debugger: that covers errors, stack and heap exhaustion (any
-`serious-condition'), and a Lisp other than SBCL."
-  (let ((holes sly-flymake-typed-holes-file))
+`serious-condition').  A Lisp other than SBCL is answered by cl-types when
+`sly-flymake-portable-directory' is set, and so is a CHECK-BUFFER that
+fails on SBCL."
+  (let ((holes sly-flymake-typed-holes-file)
+        (portable (sly-flymake--portable-call function args)))
     (sly-cl-forms-guard
      `(cl:if (cl:not (cl:member :sbcl cl:*features*))
-             (cl:list :failed (cl:format cl:nil "slynk-flymake needs SBCL, but this Lisp is ~A"
-                                         (cl:lisp-implementation-type)))
-             (cl:progn
+             ,(or portable
+                  `(cl:list :failed (cl:format cl:nil "slynk-flymake needs SBCL, but this Lisp is ~A~@[; set sly-flymake-portable-directory to check it with cl-types~]"
+                                               (cl:lisp-implementation-type)
+                                               ,(if (assoc function sly-flymake--portable-functions) 'cl:t 'cl:nil))))
+             ,(sly-flymake--or-portable
+               (sly-cl-forms-guard `(cl:progn
                ,(sly-flymake--load-form sly-flymake-internals-file "SLYNK-INTERNALS")
                ,(sly-flymake--load-form sly-flymake-lisp-file "SLYNK-FLYMAKE")
                ,@(when holes
@@ -313,7 +354,8 @@ debugger: that covers errors, stack and heap exhaustion (any
                (cl:funcall (cl:or (cl:find-symbol ,function "SLYNK-FLYMAKE")
                                   (cl:error "SLYNK-FLYMAKE has no function ~A; is ~A out of date?"
                                             ,function ,(file-name-nondirectory sly-flymake-lisp-file)))
-                           ,@args))))))
+                           ,@args)))
+               (and (equal function "CHECK-BUFFER") portable))))))
 
 (defun sly-flymake--form (text package clear &optional repl)
   `(cl:progn
@@ -577,6 +619,7 @@ prompt changes the buffer but not the input that was checked."
                        (sly-flymake--note-problems (plist-get result :problems))
                        (flymake-log :debug "Check %d done %S" id sly-flymake-last-stats)
                        (funcall report-fn (sly-flymake--make-diagnostics buffer result base))
+                       (sly-flymake--recheck (plist-get result :stale))
                        (sly-flymake--scan-libraries result)
                        (when (sly-flymake--text-unchanged-p text base)
                          (setq sly-flymake--signal-sites
@@ -595,6 +638,16 @@ prompt changes the buffer but not the input that was checked."
                 report-fn (format "Bad reply from the Lisp (%s): %S"
                                   (error-message-string err) result)
                 base)))))))))
+
+(defun sly-flymake--recheck (ids)
+  "Check again the buffers named by IDS, as the Lisp sent them: a function
+they call changed in this check (cl-types only)."
+  (dolist (b (buffer-list))
+    (with-current-buffer b
+      (when (and (bound-and-true-p sly-flymake-mode) flymake-mode
+                 (member (or buffer-file-name (buffer-name)) ids))
+        ;; Not deferred: the buffer may not be shown, and no command may come.
+        (flymake-start)))))
 
 (defun sly-flymake--timeout (buffer id)
   (when (buffer-live-p buffer)
