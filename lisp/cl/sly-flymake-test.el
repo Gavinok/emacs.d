@@ -37,6 +37,8 @@
 ;; above its DEFVAR binds lexically.
 (defvar sly-compilation-finished-hook)
 (defvar slime-compilation-finished-hook)
+(defvar sly-transcript-stop-hook)
+(defvar slime-transcript-stop-hook)
 (defvar sly-connected-hook)
 (defvar slime-connected-hook)
 (defvar sly-net-process-close-hooks)
@@ -2009,9 +2011,12 @@ An edit makes it an edited one."
 ;;;; Global cleanup
 
 (defmacro sly-flymake-test--with-clean-hooks (&rest body)
-  "Run BODY with the global hooks and the sync timer empty, and no Lisp."
+  "Run BODY with the global hooks and the timers empty, and no Lisp."
   (declare (indent 0))
-  `(let ((sly-compilation-finished-hook nil)
+  `(let ((sly-transcript-stop-hook nil)
+         (slime-transcript-stop-hook nil)
+         (sly-flymake--recheck-timer nil)
+         (sly-compilation-finished-hook nil)
          (slime-compilation-finished-hook nil)
          (sly-connected-hook nil)
          (slime-connected-hook nil)
@@ -2021,11 +2026,13 @@ An edit makes it an edited one."
      (unwind-protect
          (cl-letf (((symbol-function 'sly-flymake--backend) (lambda () nil)))
            ,@body)
+       (sly-flymake--cancel-recheck)
        (when (timerp sly-sync-marks--timer) (cancel-timer sly-sync-marks--timer)))))
 
 (defun sly-flymake-test--all-hooks ()
   "All the global hook values, as a list."
-  (list sly-compilation-finished-hook slime-compilation-finished-hook
+  (list sly-transcript-stop-hook slime-transcript-stop-hook
+        sly-compilation-finished-hook slime-compilation-finished-hook
         sly-connected-hook slime-connected-hook
         sly-net-process-close-hooks slime-net-process-close-hooks))
 
@@ -2069,6 +2076,99 @@ An edit makes it an edited one."
         (should-not (sly-sync-marks--mode-in-use-p))
         (should-not sly-sync-marks--timer)
         (should-not (cl-some #'identity (sly-flymake-test--all-hooks)))))))
+
+;;;; Rechecking when the image changes
+
+(defmacro sly-flymake-test--counting-checks (&rest body)
+  "Run BODY in a buffer on screen with `sly-flymake-mode' on.
+In BODY, `checked' lists the buffers that Flymake was started in since."
+  (declare (indent 0))
+  `(sly-flymake-test--with-clean-hooks
+     (let ((buffer (generate-new-buffer " *slyfly-shown*")) (checked nil))
+       (unwind-protect
+           (save-window-excursion
+             (switch-to-buffer buffer)
+             (cl-letf (((symbol-function 'buffer-list) (lambda (&rest _) (list buffer)))
+                       ((symbol-function 'trusted-content-p) (lambda () t))
+                       ((symbol-function 'flymake-start)
+                        (lambda (&rest _) (push (current-buffer) checked))))
+               (sly-flymake-mode 1)
+               (setq checked nil)
+               ,@body))
+         (with-current-buffer buffer (sly-flymake-mode -1))
+         (advice-remove 'sly-mrepl--insert-prompt #'sly-flymake--after-eval)
+         (kill-buffer buffer)))))
+
+(defun sly-flymake-test--fire-recheck ()
+  "Run the recheck timer's function now, if there is a timer."
+  (when (timerp sly-flymake--recheck-timer)
+    (cancel-timer sly-flymake--recheck-timer)
+    (sly-flymake--recheck-visible)))
+
+(ert-deftest sly-flymake-test-recheck-after-compile-and-load ()
+  (sly-flymake-test--counting-checks
+    (run-hook-with-args 'sly-compilation-finished-hook t nil nil nil)
+    (should-not checked)                ; not until the timer
+    (sly-flymake-test--fire-recheck)
+    (should (equal checked (list buffer)))
+    ;; What C-c C-l runs when the load is done.
+    (run-hooks 'sly-transcript-stop-hook)
+    (sly-flymake-test--fire-recheck)
+    (should (equal checked (list buffer buffer)))))
+
+(ert-deftest sly-flymake-test-recheck-timer-runs ()
+  "By itself, although Emacs is idle all along."
+  (sly-flymake-test--counting-checks
+    (run-hooks 'sly-transcript-stop-hook)
+    (with-timeout (5) (while (not checked) (accept-process-output nil 0.05)))
+    (should (equal checked (list buffer)))
+    (should-not sly-flymake--recheck-timer)))
+
+(ert-deftest sly-flymake-test-recheck-once-after-many-prompts ()
+  (cl-letf (((symbol-function 'sly-mrepl--insert-prompt) (lambda (&rest _) 'prompt)))
+    (sly-flymake-test--counting-checks
+      (let ((timers (length timer-list)))
+        (dotimes (_ 3) (should (eq (sly-mrepl--insert-prompt "CL-USER" "CL-USER" 0) 'prompt)))
+        (should (= (length timer-list) (1+ timers))))
+      (sly-flymake-test--fire-recheck)
+      (should (equal checked (list buffer)))
+      (sly-flymake-mode -1)
+      (should-not (advice-member-p #'sly-flymake--after-eval 'sly-mrepl--insert-prompt)))))
+
+(ert-deftest sly-flymake-test-recheck-skips-hidden-buffers ()
+  (sly-flymake-test--counting-checks
+    (switch-to-buffer (get-buffer-create "*scratch*"))
+    (run-hooks 'sly-transcript-stop-hook)
+    (sly-flymake-test--fire-recheck)
+    (should-not checked)))
+
+(ert-deftest sly-flymake-test-recheck-after-eval-off ()
+  (sly-flymake-test--counting-checks
+    (let ((sly-flymake-recheck-after-eval nil) (tick sly-flymake--image-tick))
+      (run-hooks 'sly-transcript-stop-hook)
+      (should-not sly-flymake--recheck-timer)
+      ;; But the next check knows.
+      (should (> sly-flymake--image-tick tick)))))
+
+(ert-deftest sly-flymake-test-mode-off-cancels-recheck ()
+  (sly-flymake-test--counting-checks
+    (run-hooks 'sly-transcript-stop-hook)
+    (should (timerp sly-flymake--recheck-timer))
+    (sly-flymake-mode -1)
+    (should-not sly-flymake--recheck-timer)))
+
+(ert-deftest sly-flymake-test-image-change-clears-every-buffers-cache ()
+  "Not only that of the first buffer checked after it."
+  (sly-flymake-test--with-fake-lisp
+    (let ((sly-flymake--image-tick (1+ sly-flymake--image-tick)))
+      (cl-flet ((sent () (prin1-to-string (caar sly-flymake-test--requests))))
+        (dotimes (_ 2)
+          (sly-flymake-test--in-lisp-buffer "(foo)"
+            (sly-flymake-backend #'ignore)
+            (should (string-match-p ":clear-cache cl:t" (sent)))
+            (sly-flymake-test--answer '(:ok (:diagnostics nil)))
+            (sly-flymake-backend #'ignore)
+            (should (string-match-p ":clear-cache cl:nil" (sent)))))))))
 
 (provide 'sly-flymake-test)
 ;;; sly-flymake-test.el ends here

@@ -135,6 +135,13 @@ A check that times out is reported as an error diagnostic on the first line
 waiting forever.  nil waits forever."
   :type '(choice (const :tag "Wait forever" nil) number))
 
+(defcustom sly-flymake-recheck-after-eval t
+  "Whether evaluating or loading code rechecks the Lisp buffers on screen.
+What a check says depends on what the Lisp has loaded, so an evaluation (at
+SLY's REPL, or from a buffer) can change it.  nil leaves that to the next
+edit.  Compiling a file or a function always rechecks."
+  :type 'boolean)
+
 (defcustom sly-flymake-fasl-directory t
   "Where the Lisp compiles its side to, so it loads fast in a new image.
 t means ~/.cache/sly-flymake/ in the Lisp's home directory.  A string is
@@ -184,8 +191,13 @@ its supertypes') and :restarts, a list of (NAME ARGUMENTS-NEEDED).")
   "`buffer-chars-modified-tick' when `sly-flymake--signal-sites' arrived.")
 
 (defvar-local sly-flymake--request 0)
-(defvar sly-flymake--clear-cache nil
-  "Non-nil asks the Lisp side to forget cached results on the next check.")
+(defvar sly-flymake--image-tick 0
+  "Goes up when the Lisp image may have changed.")
+(defvar-local sly-flymake--checked-tick 0
+  "`sly-flymake--image-tick' at this buffer's last check.
+If it is behind, the next check has the Lisp forget the buffer's cached results.")
+(defvar sly-flymake--recheck-timer nil
+  "Timer that rechecks the buffers on screen after the image changed.")
 (defvar sly-flymake-last-stats nil
   "Stats plist from the last check, with :emacs-ms added: round trip time.")
 
@@ -512,7 +524,7 @@ Diagnostics are passed to REPORT-FN."
          (id (cl-incf sly-flymake--request))
          (text (save-restriction (widen)
                                  (if base (buffer-substring-no-properties base (point-max)) "")))
-         (clear (prog1 sly-flymake--clear-cache (setq sly-flymake--clear-cache nil)))
+         (clear (/= sly-flymake--checked-tick sly-flymake--image-tick))
          (sent (float-time)))
     (if (string-blank-p text)
         ;; Nothing typed at the prompt (or output just arrived): clear old marks.
@@ -521,6 +533,7 @@ Diagnostics are passed to REPORT-FN."
                (when sly-flymake-hints-function
                  (funcall sly-flymake-hints-function buffer nil)))
       (setq sly-flymake--in-flight id
+            sly-flymake--checked-tick sly-flymake--image-tick
             sly-flymake--report-fn report-fn)
       (when sly-flymake-timeout
         (setq sly-flymake--watchdog
@@ -755,8 +768,33 @@ Asks the Lisp too: implementation, and whether the Lisp side is loaded."
 ;;;; Mode
 
 (defun sly-flymake--after-compile (&rest _)
-  "The image changed, so cached results may be stale."
-  (setq sly-flymake--clear-cache t))
+  "The image changed, so results may be stale: recheck what is on screen."
+  (cl-incf sly-flymake--image-tick)
+  (sly-flymake--cancel-recheck)
+  ;; Not an idle timer: one made while Emacs is already idle, as when the Lisp
+  ;; replies, waits for the next time it is.
+  (setq sly-flymake--recheck-timer
+        (run-at-time 0.3 nil #'sly-flymake--recheck-visible)))
+
+(defun sly-flymake--after-eval (&rest _)
+  "Something was evaluated or loaded, which may have changed the image."
+  (if sly-flymake-recheck-after-eval
+      (sly-flymake--after-compile)
+    (cl-incf sly-flymake--image-tick)))
+
+(defun sly-flymake--cancel-recheck ()
+  (when (timerp sly-flymake--recheck-timer)
+    (cancel-timer sly-flymake--recheck-timer))
+  (setq sly-flymake--recheck-timer nil))
+
+(defun sly-flymake--recheck-visible ()
+  "Check the buffers that a window shows."
+  (setq sly-flymake--recheck-timer nil)
+  (dolist (b (buffer-list))
+    (when (get-buffer-window b 'visible)
+      (with-current-buffer b
+        (when (and (bound-and-true-p sly-flymake-mode) flymake-mode)
+          (flymake-start))))))
 
 (defun sly-flymake--restart-all (&rest _)
   (dolist (b (buffer-list))
@@ -799,7 +837,11 @@ Flymake disables the backend before calling it, so nothing else would say so."
   (cl-some (lambda (b) (buffer-local-value 'sly-flymake-mode b)) (buffer-list)))
 
 (defun sly-flymake--remove-global-hooks ()
-  "Remove the global hooks `sly-flymake-mode' adds."
+  "Remove the global hooks and advice `sly-flymake-mode' adds, and its timer."
+  (sly-flymake--cancel-recheck)
+  (remove-hook 'sly-transcript-stop-hook #'sly-flymake--after-eval)
+  (remove-hook 'slime-transcript-stop-hook #'sly-flymake--after-eval)
+  (advice-remove 'sly-mrepl--insert-prompt #'sly-flymake--after-eval)
   (remove-hook 'sly-compilation-finished-hook #'sly-flymake--after-compile)
   (remove-hook 'slime-compilation-finished-hook #'sly-flymake--after-compile)
   (remove-hook 'sly-connected-hook #'sly-flymake--restart-all)
@@ -817,6 +859,10 @@ If nothing shows up, \\[sly-flymake-status] says why."
         (add-hook 'flymake-diagnostic-functions #'sly-flymake-backend nil t)
         (add-hook 'sly-compilation-finished-hook #'sly-flymake--after-compile)
         (add-hook 'slime-compilation-finished-hook #'sly-flymake--after-compile)
+        ;; After C-c C-l, C-x C-e and the like; the REPL has no hook of its own.
+        (add-hook 'sly-transcript-stop-hook #'sly-flymake--after-eval)
+        (add-hook 'slime-transcript-stop-hook #'sly-flymake--after-eval)
+        (advice-add 'sly-mrepl--insert-prompt :after #'sly-flymake--after-eval)
         (add-hook 'sly-connected-hook #'sly-flymake--restart-all)
         (add-hook 'slime-connected-hook #'sly-flymake--restart-all)
         (add-hook 'sly-net-process-close-hooks #'sly-flymake--connection-closed)
