@@ -22,7 +22,7 @@
    ;; types
    #:type-object #:+any+ #:+nothing+ #:ct #:safe-ct #:type-known-p #:unparse-type
    #:type-or #:type-and #:type-not #:type-equal-p #:subtype-p #:types-overlap-p
-   #:union-members #:type-of-value #:+extended-sequence+
+   #:union-members #:whole-streams #:type-of-value #:+extended-sequence+
    ;; types of several values, and of functions
    #:parse-values-type #:first-value-type #:values-type-parts
    #:function-type-p #:function-type-parts #:function-type-result
@@ -82,6 +82,13 @@ DEFTYPE, a class the image doesn't have yet)."
 (defun union-members (ty)
   "The types that TY is a union of, or NIL when it isn't one."
   (and (typep ty 'sb-kernel:union-type) (sb-kernel:union-type-types ty)))
+
+(defun whole-streams (ty)
+  "TY, but with every STREAM in it if it has both of SBCL's kinds of stream.
+There are no others, but SBCL can't tell."
+  (if (subtype-p (ct '(or sb-gray:fundamental-stream sb-kernel:ansi-stream)) ty)
+      (type-or ty (ct 'stream))
+      ty))
 
 (defun type-of-value (x) (sb-kernel:ctype-of x))
 
@@ -223,12 +230,17 @@ is the right answer; don't print it per read."
 (deftype compiler-error () "What the compiler signals for code it can't compile."
   'sb-c:compiler-error)
 
-(defun compiler-position ()
+(defun compiler-position (&optional errorp)
   "What the compiler is at, for the handler of a condition it signals.
+ERRORP: it is a COMPILER-ERROR, signaled while the form is still being converted:
+then the compiler's context is only what that form is in.
 Returns (values path form): PATH, a list of positions from a list of the toplevel
 form on down, so that it starts with 0, or FORM itself, or neither."
   (let ((ctx sb-c::*compiler-error-context*))
-    (cond ((sb-c::node-p ctx)
+    (cond ((and errorp (boundp 'sb-c::*current-path*)
+                (member 'sb-c::original-source-start sb-c::*current-path*))
+           (values (reverse (sb-c::source-path-original-source sb-c::*current-path*)) nil))
+          ((sb-c::node-p ctx)
            (values (reverse (sb-c::source-path-original-source (sb-c::node-source-path ctx))) nil))
           ((sb-c::compiler-error-context-p ctx)
            (values (reverse (sb-c::compiler-error-context-original-source-path ctx)) nil))

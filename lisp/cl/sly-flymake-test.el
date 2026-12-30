@@ -375,6 +375,99 @@ WRAPPER, a format string with one ~A, wraps the printed form."
       (should-not (cl-find-if (lambda (d) (eq (nth 2 d) :note)) diags))
       (should (cl-find-if (lambda (d) (string-match-p "CAR" (nth 3 d))) diags)))))
 
+(ert-deftest sly-flymake-test-sbcl-missing-packages ()
+  "A package that isn't loaded is one warning, not one for each symbol from it."
+  (sly-flymake-test--with-sbcl
+    (let ((packages "(cl:list ~A (cl:count-if (cl:lambda (p) (cl:search \"SCRATCH\" (cl:package-name p))) (cl:list-all-packages)))"))
+      (pcase-dolist
+          (`(,text . ,expected)
+           '(;; :USE: any symbol may be the package's.
+             ("(defpackage #:slyfly-t (:use #:cl #:nope))
+(in-package #:slyfly-t)
+(defun f (x) (from-nope x *nope*))
+(defun g (x) (the nope-type (car x 1)))" "Package NOPE isn't loaded" "function car is called")
+             ;; A prefix.  The form is still read, so F is defined.
+             ("(defun f () (nope:a (nope::b \"other: x\"))) ; third: y
+(defun g () (f 1))" "Package NOPE isn't loaded" "function called with one argument")
+             ;; Only what is imported is unknown.
+             ("(defpackage #:slyfly-t (:use #:cl) (:import-from #:nope #:a))
+(in-package #:slyfly-t)
+(defun f () (a) (typo))" "Package NOPE isn't loaded" "undefined function: typo")
+             ;; Nothing is missing: the buffer's own packages.
+             ("(defpackage #:slyfly-a (:use #:cl) (:export #:f))
+(defpackage #:slyfly-t (:use #:cl #:slyfly-a))
+(in-package #:slyfly-t)
+(defun h () \"slyfly-t: x\" (slyfly-t::g) (slyfly-a:f))
+(defun g () (typo))" "undefined function: typo")
+             ("(defun f () \"nope: x\" (typo)) ; nope:a" "undefined function: typo")
+             ;; What a macro from the package gets need not be code, or it may
+             ;; bind a special variable, but code elsewhere is checked.
+             ("(defpackage #:slyfly-t (:use #:cl #:nope))
+(in-package #:slyfly-t)
+(defun f (x) (match x ((list a b) (declare (ignore b)) a) (otherwise 1)) (undefinedvar))
+(defun g (x) (let ((*nope* x)) (car)) zork)
+(defmethod h ((x nope-class)) x)
+(defun i () (match 1 (string 1 2 3)) (string 1 2 3))" "string is called with" "Package NOPE isn't loaded" "The function car is called")))
+        (pcase-let* ((`(,result ,left)
+                      (sly-flymake-test--run-in-sbcl
+                       (sly-flymake--form text (if (string-match-p "in-package" text) "SLYFLY-T" "CL-USER") nil)
+                       packages))
+                     (messages (delete-dups (mapcar (lambda (d) (nth 3 d)) (plist-get result :diagnostics)))))
+          (ert-info ((format "%s\n%S" text messages))
+            (should-not (plist-get result :problems))
+            (should (eql left 0))
+            (dolist (e expected)
+              (should (cl-find-if (lambda (m) (string-match-p (regexp-quote e) m)) messages)))
+            (dolist (m messages)
+              (should-not (string-match-p "scratch" (downcase m)))
+              (should (cl-find-if (lambda (e) (string-match-p (regexp-quote e) m)) expected)))))))))
+
+(ert-deftest sly-flymake-test-sbcl-buffer-special-variables ()
+  "A LET of a variable that the buffer has a DEFVAR for binds it dynamically."
+  (sly-flymake-test--with-sbcl
+    (let ((result (sly-flymake-test--run-in-sbcl
+                   (sly-flymake--form "(defvar *slyfly-v* nil)
+(defun f () (let ((*slyfly-v* 1)) (g)))
+(defun g () (if *slyfly-v* 1 2))
+(defun h (s) (and (interactive-stream-p s) (streamp s)))
+(defun i () (h *standard-input*) (interactive-stream-p *standard-input*))" "CL-USER" nil))))
+      (should (equal (plist-get result :diagnostics) nil)))))
+
+(ert-deftest sly-flymake-test-sbcl-method-on-buffer-class ()
+  "A method on a class that only the buffer defines is fine; a misspelt class isn't."
+  (sly-flymake-test--with-sbcl
+    (let* ((text "(defclass slyfly-c () ())
+(defstruct slyfly-s a)
+(defgeneric f (x))
+(defmethod f ((x slyfly-c)) x)
+(defmethod f ((x slyfly-s)) x)
+(defmethod f ((x slyfly-z)) x)")
+           (diags (plist-get (sly-flymake-test--run-in-sbcl (sly-flymake--form text "CL-USER" nil))
+                             :diagnostics)))
+      (should (= (length diags) 1))
+      (should (string-match-p "specializer slyfly-z" (nth 3 (car diags)))))))
+
+(ert-deftest sly-flymake-test-sbcl-package-loaded-later ()
+  "Loading the missing package takes effect, though the buffer's text is the same."
+  (sly-flymake-test--with-sbcl
+    (let ((form (sly-flymake--form "(defun f () (slyfly-late:g 1))" "CL-USER" nil)))
+      (pcase-let ((`(,before ,_ ,after)
+                   (sly-flymake-test--run-in-sbcl
+                    form "(cl:list ~A (cl:progn (cl:defpackage :slyfly-late (:use :cl) (:export :g))
+ (cl:eval (cl:read-from-string \"(cl:defun slyfly-late:g () 1)\")) nil) ~A)")))
+        (should (string-match-p "Package SLYFLY-LATE isn't loaded" (nth 3 (car (plist-get before :diagnostics)))))
+        (should (= (length (plist-get after :diagnostics)) 1))
+        (should (string-match-p "called with one argument" (nth 3 (car (plist-get after :diagnostics)))))))))
+
+(ert-deftest sly-flymake-test-sbcl-error-position ()
+  "A malformed form is marked itself, not the whole definition."
+  (sly-flymake-test--with-sbcl
+    (let* ((text "(defun f (x)\n  (print ((list x) x)))\n")
+           (diags (plist-get (sly-flymake-test--run-in-sbcl (sly-flymake--form text "CL-USER" nil))
+                             :diagnostics)))
+      (should (equal (mapcar (lambda (d) (list (substring text (nth 0 d) (nth 1 d)) (nth 2 d))) diags)
+                     '(("((list x) x)" :error)))))))
+
 (ert-deftest sly-flymake-test-sbcl-known-package-no-note ()
   (sly-flymake-test--with-sbcl
     (let ((result (sly-flymake-test--run-in-sbcl

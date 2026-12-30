@@ -71,6 +71,11 @@
        (let ((members (union-members (ct '(or string function)))))
          (and members (null (union-members (ct 'cons)))
               (same (reduce #'type-or members) '(or string function)))))
+;; The methods of a function for all streams have these two kinds between them.
+(check (whole-streams)
+       (and (same (whole-streams (ct '(or sb-gray:fundamental-stream sb-kernel:ansi-stream null))) '(or stream null))
+            (same (whole-streams (ct 'file-stream)) 'file-stream)
+            (same (whole-streams (ct t)) t)))
 (check (type-of-value) (and (same (type-of-value 5) '(integer 5 5)) (same (type-of-value nil) 'null)
                             (subtype-p (type-of-value "a") (ct 'string))))
 ;; What a non-empty sequence is spelled with.
@@ -183,6 +188,16 @@
                     (compile nil form)))
          ;; Outside the compiler there is no position.
          (and (member bad found :test #'eq) (equal '(nil nil) (multiple-value-list (compiler-position))))))
+;; An error in a form, not only what the form is in.
+(check (compiler-position)
+       (let* ((bad '((list x) x)) (form (list 'lambda '(x) (list 'print bad))) (found nil))
+         (quietly (handler-bind ((compiler-error
+                                   (lambda (c) (declare (ignore c))
+                                     (let ((at (list form)))
+                                       (dolist (i (compiler-position t)) (setf at (nth i at)))
+                                       (push at found)))))
+                    (compile nil form)))
+         (eq (first (last found)) bad)))
 (check (message-without-references)
        (let ((texts '()))
          (quietly (handler-bind ((warning (lambda (c)

@@ -88,6 +88,11 @@ unknown value, so nothing inside it is checked.")
 ;;;; ------------------------------------------------------------------
 ;;;; Reading with positions
 
+(defmacro as-written (form &optional default)
+  "The value of FORM, which takes apart what the user wrote, or DEFAULT if that is
+malformed.  Any other error is ours, and must not be hidden: see SYNC-STATUS."
+  `(handler-case ,form (error () ,default)))
+
 (defun whitespacep (c) (member c '(#\Space #\Tab #\Newline #\Return #\Page #\Linefeed)))
 
 (defun delimiterp (char rt)
@@ -215,30 +220,131 @@ one SLY picked for the buffer (`slynk:*readtable-alist*', sly-named-readtables).
 
 (defvar *defpackage-names* (make-hash-table :test 'eq :weakness :key))
 
+;;; Packages that aren't loaded.  What comes from one can't be checked, so it is
+;;; said once that the package isn't there, not for each symbol from it.
+;;;  * foo:bar is read as a symbol of a stand-in for FOO.  Only our own packages
+;;;    know that one as FOO, by a local nickname: the image has no new package.
+;;;  * After (:use foo) any symbol may be FOO's, unless the buffer defines it.
+
+(defvar *stand-ins* (make-hash-table :test 'eq :weakness :key)
+  "Stand-in package -> the name of the package that isn't loaded.")
+(defvar *incomplete* (make-hash-table :test 'eq :weakness :key)
+  "Package for a DEFPACKAGE -> (:USES bool :SYMBOLS symbols), what it needs from packages
+that aren't loaded: any symbol, or these.")
+(defvar *defpackages* '()
+  "While reading: the buffer's own DEFPACKAGEs so far, an alist name -> options.")
+
+(defun package-designator-p (x) (typep x '(or string symbol character)))
+
+(defun loaded-package (name)
+  "The package NAME names, but not a stand-in: *PACKAGE* may know some by a nickname."
+  (let ((p (find-package name)))
+    (and p (not (gethash p *stand-ins*)) p)))
+
+(defun make-stand-ins (text)
+  "An alist name -> new package, for what looks like a prefix of a symbol in TEXT but
+is no package.  Some are only in a comment or string; nothing is read into those."
+  (let ((out '()))
+    (loop for colon = (position #\: text) then (position #\: text :start (1+ colon))
+          while colon
+          do (let* ((start (1+ (or (position-if-not #'token-char-p text :end colon :from-end t) -1)))
+                    (name (string-upcase (subseq text start colon))))
+               (unless (or (= start colon) (find-if (lambda (c) (find c "#|\\:")) name)
+                           (find-package name) (assoc name out :test #'string=))
+                 (let ((p (make-package (format nil "SLYNK-FLYMAKE-SCRATCH-~D" (incf *scratch-counter*)) :use '())))
+                   (setf (gethash p *stand-ins*) name)
+                   (push (cons name p) out)))))
+    out))
+
+(defun from-missing-package-p (symbol)
+  "Could SYMBOL be from a package that isn't loaded?"
+  (let* ((package (symbol-package symbol)) (missing (and package (gethash package *incomplete*))))
+    (and package
+         (or (gethash package *stand-ins*)
+             (getf missing :uses)
+             (member symbol (getf missing :symbols)))
+         t)))
+
+(defun missing-packages (tls defined text)
+  "Diagnostics for the packages that TLS need and that aren't loaded, one for each.
+DEFINED: the names of those that the buffer itself has a DEFPACKAGE for."
+  (let ((said (copy-list defined)) (out '()))
+    (flet ((say (name tl prefixp)
+             (unless (member name said :test #'string=)
+               (push name said)
+               (let* ((start (tl-start tl)) (end (min (length text) (tl-end tl)))
+                      (pos (search (if prefixp (concatenate 'string name ":") name) text
+                                   :start2 start :end2 end :test #'char-equal)))
+                 (push (list (or pos start) (if pos (+ pos (length name)) (1+ start)) :warning
+                             (format nil "Package ~A isn't loaded, so calls to what it defines aren't checked; load the system that defines it"
+                                     name)
+                             nil)
+                       out)))))
+      (dolist (tl tls)
+        (let ((form (tl-form tl)))
+          (when (and (consp form) (eq (car form) 'defpackage))
+            (dolist (name (missing-in-defpackage (as-written (cddr form)))) (say name tl nil))))
+        (loop for s being the hash-keys of (symbols-in (tl-form tl))
+              for name = (and (symbolp s) (symbol-package s) (gethash (symbol-package s) *stand-ins*))
+              when name do (say name tl t))))
+    (nreverse out)))
+
+(defun missing-in-defpackage (options)
+  "The names of the packages in OPTIONS, a DEFPACKAGE's, that aren't loaded."
+  (let ((out '()))
+    (flet ((consider (x)
+             (when (and (package-designator-p x) (not (loaded-package x)))
+               (pushnew (string x) out :test #'string=))))
+      (as-written
+       (dolist (o options)
+         (when (consp o)
+           (case (car o)
+             (:use (mapc #'consider (cdr o)))
+             ((:import-from :shadowing-import-from) (consider (second o)))
+             (:local-nicknames (dolist (pair (cdr o)) (consider (second pair)))))))))
+    (nreverse out)))
+
+(defun buffer-exports (name)
+  "What the buffer's own DEFPACKAGE of NAME, which isn't loaded, exports."
+  (loop for o in (cdr (assoc (string name) *defpackages* :test #'string=))
+        when (and (consp o) (eq (car o) :export)) append (cdr o)))
+
 (defun package-from-defpackage (name options)
   "A scratch package standing in for a DEFPACKAGE that the image has not loaded.
 It is its own target, so its scratch clone is itself."
   (let* ((use (or (loop for o in options when (and (consp o) (eq (car o) :use))
-                          append (remove nil (mapcar #'find-package (cdr o))))
+                          append (remove nil (mapcar #'loaded-package (cdr o))))
                   (list (find-package :cl))))
          (p (make-package (format nil "SLYNK-FLYMAKE-SCRATCH-~D" (incf *scratch-counter*)) :use use)))
-    (setf (gethash p *defpackage-names*) (string-upcase name))
+    (setf (gethash p *defpackage-names*) (string-upcase name)
+          (gethash p *incomplete*)
+          (list :uses (some (lambda (name) (not (assoc name *defpackages* :test #'string=)))
+                            (missing-in-defpackage (remove :use options :key (lambda (o) (and (consp o) (car o)))
+                                                                        :test-not #'eq)))
+                :symbols (loop for o in options
+                               for names = (and (consp o)
+                                                (as-written
+                                                 (case (car o)
+                                                   (:use (mapcan #'buffer-exports (remove-if #'loaded-package (cdr o))))
+                                                   ((:import-from :shadowing-import-from)
+                                                    (unless (loaded-package (second o)) (copy-list (cddr o)))))))
+                               append (as-written (mapcar (lambda (n) (intern (string n) p)) names)))))
     (dolist (o options p)
       (when (consp o)
         (ignore-errors
          (case (car o)
            (:shadow (dolist (n (cdr o)) (shadow (string n) p)))
            (:shadowing-import-from
-            (let ((from (find-package (second o))))
+            (let ((from (loaded-package (second o))))
               (when from (dolist (n (cddr o))
                            (let ((s (find-symbol (string n) from))) (when s (shadowing-import (list s) p)))))))
            (:import-from
-            (let ((from (find-package (second o))))
+            (let ((from (loaded-package (second o))))
               (when from (dolist (n (cddr o))
                            (let ((s (find-symbol (string n) from))) (when s (import (list s) p)))))))
            (:local-nicknames
             (dolist (pair (cdr o))
-              (let ((real (find-package (second pair))))
+              (let ((real (loaded-package (second pair))))
                 (when real (sb-ext:add-package-local-nickname (string (first pair)) real p)))))))))))
 
 (defun clean-package-name (name)
@@ -276,12 +382,17 @@ NIL too when named-readtables isn't loaded: we never load it ourselves."
 (defun read-toplevel-forms (text initial map)
   "Returns (values tls diags scratch-packages)."
   (let ((rt (make-source-readtable map))
+        (stand-ins (make-stand-ins text))
         (scratch (make-hash-table))
-        (tls '()) (diags '()) (defpackages '()))
+        (tls '()) (diags '()) (*defpackages* '()))
     (flet ((scratch-for (pkg)
              (or (gethash pkg scratch)
-                 (setf (gethash pkg scratch)
-                       (if (search "SLYNK-FLYMAKE-SCRATCH-" (package-name pkg)) pkg (make-scratch-package pkg)))))
+                 (let ((p (if (search "SLYNK-FLYMAKE-SCRATCH-" (package-name pkg)) pkg (make-scratch-package pkg))))
+                   (loop with own = (gethash p *defpackage-names*)
+                         for (name . stand-in) in stand-ins
+                         unless (let ((*package* p)) (find-package name)) ; one of its own nicknames
+                           do (sb-ext:add-package-local-nickname name (if (equal name own) p stand-in) p))
+                   (setf (gethash pkg scratch) p))))
            (err (start end fmt &rest args)
              (push (list start (max end (1+ start)) :error (apply #'format nil fmt args) nil) diags)))
       (let ((target initial))
@@ -291,7 +402,16 @@ NIL too when named-readtables isn't loaded: we never load it ourselves."
             (loop
              (tagbody
               (let ((before (file-position s)) form)
-                (handler-case (setf form (read-preserving-whitespace s nil s))
+                (handler-case
+                    (handler-bind
+                        ((package-error        ; foo:bar, but ours export nothing
+                           (lambda (e)
+                             (let ((p (package-error-package e)))
+                               (when (and (packagep p)
+                                          (or (gethash p *stand-ins*) (gethash p *defpackage-names*))
+                                          (find-restart 'continue e))
+                                 (continue e))))))
+                      (setf form (read-preserving-whitespace s nil s)))
                   (end-of-file ()
                     (let ((p (form-start text before)))
                       (err p (1+ p) "Unfinished form: the reader reached the end of the buffer"))
@@ -310,12 +430,12 @@ NIL too when named-readtables isn't loaded: we never load it ourselves."
                        (end (file-position s)))
                   (push (make-tl :form form :start start :end end :target target :scratch *package*) tls)
                   (when (and (consp form) (eq (car form) 'defpackage) (consp (cdr form))
-                             (typep (second form) '(or string symbol character)))
-                    (push (cons (string (second form)) (cddr form)) defpackages))
+                             (package-designator-p (second form)))
+                    (push (cons (string (second form)) (cddr form)) *defpackages*))
                   (when (and (consp form) (eq (car form) 'in-package) (consp (cdr form)))
-                    (let ((pkg (and (typep (second form) '(or string symbol character))
-                                    (or (find-package (second form))
-                                        (let ((d (assoc (string (second form)) defpackages :test #'string-equal)))
+                    (let ((pkg (and (package-designator-p (second form))
+                                    (or (loaded-package (second form))
+                                        (let ((d (assoc (string (second form)) *defpackages* :test #'string-equal)))
                                           (and d (setf (gethash d scratch) (package-from-defpackage (car d) (cdr d)))))))))
                       (cond (pkg (setf target pkg *package* (scratch-for pkg)))
                             (t (err start end "Package ~A does not exist in the Lisp image yet; load its DEFPACKAGE to check the rest of this buffer"
@@ -329,8 +449,11 @@ NIL too when named-readtables isn't loaded: we never load it ourselves."
                                     (second form))
                                (return)))))))
               next))))
-        (values (nreverse tls) (nreverse diags)
-                (loop for k being the hash-keys of scratch using (hash-value v) collect (cons k v)))))))
+        (setf tls (nreverse tls))
+        (values tls
+                (append (missing-packages tls (mapcar #'car *defpackages*) text) (nreverse diags))
+                (append (loop for (name . p) in stand-ins collect (cons (list name) p))
+                        (loop for k being the hash-keys of scratch using (hash-value v) collect (cons k v))))))))
 
 ;;;; ------------------------------------------------------------------
 ;;;; What the buffer defines
@@ -454,6 +577,12 @@ NIL too when named-readtables isn't loaded: we never load it ourselves."
     (dolist (tl tls)
       (let ((*package* (tl-scratch tl)))
         (collect-form ctx (tl-form tl))))
+    ;; As the DEFVAR would.  A declaration around the form isn't enough: a LET in it
+    ;; would still bind a lexical variable.  Only for symbols of our own, not to
+    ;; change the image; see COMPILE-FORM for others.
+    (dolist (s (ctx-specials ctx))
+      (when (and (symbolp s) (symbol-package s) (scratch-symbol-p s))
+        (ignore-errors (proclaim `(special ,s)))))
     ctx))
 
 ;;;; Per-form wrapper: only the definitions this form mentions.
@@ -552,14 +681,14 @@ NIL too when named-readtables isn't loaded: we never load it ourselves."
                  (message-without-references c))
              (error () (format nil "~A" (type-of c))))))
     (setf s (replace-all (collapse s) " Use *BREAK-ON-SIGNALS* to intercept." ""))
-    (loop for (scratch . real) in *scratch-names*
-          do (setf s (replace-all s (concatenate 'string scratch "::") "")
-                   s (replace-all s scratch real)))
-    s))
+    (let ((stream (search " Stream: #<" s)))  ; a reader error's: our own string
+      (when stream (setf s (subseq s 0 stream))))
+    ;; Slynk has the printer write symbols in lower case.
+    (clean-scratch-names s)))
 
-(defun locate (form map default)
+(defun locate (form map default &optional errorp)
   "Range (start . end) for the current compiler context, or DEFAULT."
-  (multiple-value-bind (path direct) (compiler-position)
+  (multiple-value-bind (path direct) (compiler-position errorp)
     (cond (direct (or (gethash direct map) default))
           ((and path (>= (length path) (length *form-path*))
                 (equal (subseq path 0 (length *form-path*)) *form-path*))
@@ -645,24 +774,81 @@ condition names."
        (some (lambda (a) (and (symbolp a) a (null (symbol-package a)) (string= (symbol-name a) "_")))
              (ignore-errors (simple-condition-format-arguments c)))))
 
+(defun about-symbols (c)
+  "The symbols that the compiler's condition C names."
+  (and (typep c 'simple-condition)
+       (loop for name in (as-written (simple-condition-format-arguments c))
+             for s = (if (consp name) (as-written (fun-name-symbol name)) name)
+             when (and s (symbolp s)) collect s)))
+
+(defun not-its-fault-p (msg symbols ctx)
+  "Is the warning MSG, about SYMBOLS, only due to what the image doesn't have?"
+  (flet ((starred-p (s) (let ((n (symbol-name s))) (and (> (length n) 2) (char= #\* (char n 0))))))
+    (cond ((or (eql 0 (search "undefined " msg)) (search " of undefined " msg) ; "2 more uses of ..."
+               (search "Cannot find type for specializer" msg))
+           (or (some #'from-missing-package-p symbols)
+               (and (or (search "undefined type" msg) (search "Cannot find type for specializer" msg))
+                    (some (lambda (s) (member s (ctx-types ctx))) symbols))))
+          ;; Special in the buffer, but not a symbol we could make so; or perhaps
+          ;; special in the package that isn't there.
+          ((or (search "using the lexical binding" msg) (search "never used" msg))
+           (some (lambda (s) (or (member s (ctx-specials ctx))
+                                 (and (starred-p s) (from-missing-package-p s))))
+                 symbols)))))
+
+(defun calls-of (names form)
+  "The lists in FORM that start with one of the symbols NAMES."
+  (let ((out '()) (seen (make-hash-table :test 'eq)))
+    (labels ((walk (x)
+               (loop while (and (consp x) (not (gethash x seen)))
+                     do (setf (gethash x seen) t)
+                        (when (member (car x) names) (push x out))
+                        (walk (car x))
+                        (setf x (cdr x)))))
+      (when names (walk form)))
+    out))
+
+(defun within-any-p (start end ranges)
+  "Is START to END inside one of RANGES, but not the whole of it?"
+  (some (lambda (r) (and (<= (car r) start) (<= end (cdr r)) (not (and (= (car r) start) (= end (cdr r))))))
+        ranges))
+
+(defun drop-in-calls (diags calls ranges)
+  "DIAGS, a list of (diagnostic . symbols), less those about something in CALLS,
+which are at RANGES.  Those are of operators from packages that aren't loaded.
+Each may be a macro, and then what is in it need not be code."
+  (let ((symbols (make-hash-table :test 'eq)))
+    (dolist (call calls) (symbols-in (cdr call) symbols))
+    (remove-if (lambda (d)
+                 (destructuring-bind ((start end severity msg &rest more) . about) d
+                   (declare (ignore severity more))
+                   (or (and (search "undefined" msg)
+                            (some (lambda (s) (gethash s symbols)) about))
+                       (within-any-p start end ranges))))
+               diags)))
+
 (defun compile-form (tl ctx map)
-  "Compile one top-level form. Returns a list of diagnostics."
+  "Compile one top-level form.  Returns a list of diagnostics, and the ranges of the
+calls in it to what a package that isn't loaded defines."
   (let* ((form (tl-form tl))
          (default (cons (tl-start tl) (min (tl-end tl) (+ (tl-start tl) 1))))
-         (diags '())
+         (diags '())                    ; (diagnostic . symbols)
+         (missing '())                  ; functions from packages that aren't loaded
+         (ranges '())
          (has-hole (tl-holes tl)))
     (when (or (atom form) (eq (car form) 'declaim)) (return-from compile-form nil))
     (multiple-value-bind (macros consts stubs stub-names declares) (form-context form ctx)
       (let ((wrapper (wrap-form form macros consts stubs stub-names declares (tl-holes tl))))
         (flet ((add (severity c)
-                 (let ((range (narrow (locate form map default) c tl))
-                       (msg (condition-message c)))
+                 (let ((range (narrow (locate form map default (eq severity :error)) c tl))
+                       (msg (condition-message c))
+                       (symbols (about-symbols c)))
+                   (when (search "undefined function" msg)
+                     (setf missing (append (remove-if-not #'from-missing-package-p symbols) missing)))
                    (unless (or (and has-hole (search "never used" msg))
-                               (and (eq severity :style-warning)
-                                (some (lambda (ty) (search (format nil "~A" ty) msg :test #'char-equal))
-                                      (ctx-types ctx))
-                                (search "undefined type" msg :test #'char-equal)))
-                     (pushnew (list (car range) (cdr range) severity msg nil) diags :test #'equal)))))
+                               (not-its-fault-p msg symbols ctx))
+                     (pushnew (cons (list (car range) (cdr range) severity msg nil) symbols) diags
+                              :test #'equal :key #'car)))))
           (handler-bind
               ((sb-ext:compiler-note
                  (lambda (c)
@@ -688,10 +874,13 @@ condition names."
                      (with-compilation-unit (:override t)
                        (compile nil wrapper)))))
               (error (e)
-                (push (list (car default) (cdr default) :error (collapse (princ-to-string e)) nil) diags)))))))
+                (push (list (list (car default) (cdr default) :error (collapse (princ-to-string e)) nil)) diags)))))))
+    (let ((calls (calls-of missing form)))
+      (setf ranges (loop for call in calls for range = (gethash call map) when range collect range)
+            diags (mapcar #'car (if calls (drop-in-calls diags calls ranges) diags))))
     (when (find :error diags :key #'third)
       (setf diags (remove-if (lambda (d) (search "never used" (fourth d))) diags)))
-    (nreverse diags)))
+    (values (nreverse diags) ranges)))
 
 ;;;; Hole diagnostics
 
@@ -871,6 +1060,9 @@ forms with a #. in them, which aren't read as they will be."
   (let ((*package* (tl-scratch tl)) (*print-pretty* nil) (*print-circle* t) (*print-readably* nil))
     (prin1-to-string (list (target-name (tl-target tl)) macros consts
                            (mapcar (lambda (s) (list (first s) (second s))) stubs) declares
+                           ;; What is missing: recheck when its package is loaded.
+                           (loop for s being the hash-keys of (symbols-in (tl-form tl))
+                                 when (from-missing-package-p s) collect (symbol-name s))
                            ;; Macros from the image: recheck when one is redefined.
                            (loop for s being the hash-keys of (symbols-in (tl-form tl))
                                  for fn = (macro-function s)
@@ -899,7 +1091,8 @@ TYPES: :OFF, :CERTAIN, :RELAXED or :PEDANTIC for the type checker;
                   (if (and e (not clear-cache) (< (- now (car e)) *cache-ttl*)) (cdr e) (make-hash-table :test 'equal))))
            (new (make-hash-table :test 'equal))
            (diags '()) (compiled 0) (cached 0) (scratch '()) (ntls 0)
-           (type-hints '()) (signals '()) (unscanned '()) (type-ms nil) (problems '()))
+           (type-hints '()) (signals '()) (unscanned '()) (type-ms nil) (problems '())
+           (missing-calls '()))         ; ranges of calls to what a missing package defines
       (unwind-protect
            (multiple-value-bind (tls read-diags scratch-alist)
                (read-toplevel-forms text (guess-package package-name) map)
@@ -937,15 +1130,21 @@ TYPES: :OFF, :CERTAIN, :RELAXED or :PEDANTIC for the type checker;
                                             (string (code-char 0))
                                             (context-key tl macros consts stubs declares))))
                         (hit (nth-value 1 (gethash key old)))
-                        (rel (if hit
-                                 (gethash key old)
-                                 (let* ((ds (append (compile-form tl ctx map)
-                                                    (loop for h in (tl-holes tl)
-                                                          when (hole-found h)
-                                                            collect (hole-diagnostic h tl text)))))
-                                   (incf compiled)
-                                   (mapcar (lambda (d) (list* (- (first d) (tl-start tl)) (- (second d) (tl-start tl)) (cddr d)))
-                                           ds)))))
+                        ;; (diagnostics . ranges), with positions from the form's start.
+                        (entry (if hit
+                                   (gethash key old)
+                                   (multiple-value-bind (ds ranges) (compile-form tl ctx map)
+                                     (incf compiled)
+                                     (cons (mapcar (lambda (d)
+                                                     (list* (- (first d) (tl-start tl)) (- (second d) (tl-start tl)) (cddr d)))
+                                                   (append ds (loop for h in (tl-holes tl)
+                                                                    when (hole-found h)
+                                                                      collect (hole-diagnostic h tl text))))
+                                           (loop for (start . end) in ranges
+                                                 collect (cons (- start (tl-start tl)) (- end (tl-start tl))))))))
+                        (rel (car entry)))
+                   (loop for (start . end) in (cdr entry)
+                         do (push (cons (+ start (tl-start tl)) (+ end (tl-start tl))) missing-calls))
                    (let ((re (find-if (lambda (p) (and (>= p (tl-start tl)) (< p (tl-end tl)))) *read-evals*)))
                      (when re
                        ;; Code read through #. was not evaluated, so what the compiler says
@@ -954,7 +1153,7 @@ TYPES: :OFF, :CERTAIN, :RELAXED or :PEDANTIC for the type checker;
                                              "Not checked: this form uses #., which is not evaluated while checking" nil)
                                        (remove-if-not (lambda (d) (eq (third d) :hole)) rel)))))
                    (when hit (incf cached))
-                   (setf (gethash key new) rel)
+                   (setf (gethash key new) (cons rel (cdr entry)))
                    (dolist (d rel)
                      (push (list* (+ (first d) (tl-start tl)) (+ (second d) (tl-start tl)) (cddr d)) diags))))
                ;; The type checker sees every form each time: what it says about
@@ -964,7 +1163,13 @@ TYPES: :OFF, :CERTAIN, :RELAXED or :PEDANTIC for the type checker;
                      (handler-case (type-check-tls tls ctx map text hints boundaries)
                        (error (c) (values nil nil nil (list (list nil nil nil c)))))
                    ;; Before the checker's own diagnostics join SBCL's.
-                   (setf problems (problem-messages probs diags))
+                   (setf problems (problem-messages
+                                   (remove-if (lambda (p)
+                                                (and (first p)
+                                                     (some (lambda (r) (overlapsp p (list (car r) (cdr r)))) missing-calls)))
+                                              probs)
+                                   diags)
+                         tdiags (remove-if (lambda (d) (within-any-p (first d) (second d) missing-calls)) tdiags))
                    (when (types-function "CHECK-TOPLEVELS")
                      ;; (reveal-type x) is the checker's, not an undefined function.
                      (setf diags (remove-if (lambda (d)
@@ -1175,13 +1380,8 @@ except for macros being expanded.  Later checks use the result."
     ((:function :generic-function :method)
      (or (symbolp name)
          (and (consp name) (eq (car name) 'setf) (consp (cdr name)) (symbolp (second name)) (null (cddr name)))))
-    (:package (typep name '(or string symbol character)))
+    (:package (package-designator-p name))
     (t (symbolp name))))
-
-(defmacro as-written (form &optional default)
-  "The value of FORM, which takes apart what the user wrote, or DEFAULT if that is
-malformed.  Any other error is ours, and must not be hidden: see SYNC-STATUS."
-  `(handler-case ,form (error () ,default)))
 
 (defun ll-string (ll)
   (let ((*print-pretty* nil) (*print-case* :downcase))

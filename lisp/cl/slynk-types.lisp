@@ -1044,13 +1044,14 @@ each required argument must fit the union of the methods' specializers."
   (let* ((methods (sb-mop:generic-function-methods gf))
          (nreq (length (sb-mop:method-specializers (first methods))))
          (req (loop for i below nreq
-                    collect (reduce #'join
-                                    (mapcar (lambda (m)
-                                              (let ((s (nth i (sb-mop:method-specializers m))))
-                                                (if (typep s 'sb-mop:eql-specializer)
-                                                    (ct `(eql ,(sb-mop:eql-specializer-object s)))
-                                                    (or (safe-ct (class-name s)) +t+))))
-                                            methods))))
+                    collect (whole-streams
+                             (reduce #'join
+                                     (mapcar (lambda (m)
+                                               (let ((s (nth i (sb-mop:method-specializers m))))
+                                                 (if (typep s 'sb-mop:eql-specializer)
+                                                     (ct `(eql ,(sb-mop:eql-specializer-object s)))
+                                                     (or (safe-ct (class-name s)) +t+))))
+                                             methods)))))
          (returns (if (every (lambda (m) (typep m 'sb-mop:standard-reader-method)) methods)
                       (reduce #'join
                               (mapcar (lambda (m)
