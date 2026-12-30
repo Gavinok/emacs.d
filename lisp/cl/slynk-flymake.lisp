@@ -202,9 +202,11 @@ one SLY picked for the buffer (`slynk:*readtable-alist*', sly-named-readtables).
 
 (defun make-scratch-package (target)
   (let* ((name (format nil "SLYNK-FLYMAKE-SCRATCH-~D" (incf *scratch-counter*)))
-         (p (make-package name :use (package-use-list target))))
+         (p (make-package name :use '())))
+    ;; Shadowing first: it is what lets TARGET use packages that conflict.
     (let ((shadows (package-shadowing-symbols target)))
       (when shadows (shadowing-import shadows p)))
+    (use-package (package-use-list target) p)
     (do-symbols (s target)
       (multiple-value-bind (sym status) (find-symbol (symbol-name s) target)
         (when (and (member status '(:internal :external)) (eq sym s))
@@ -315,7 +317,20 @@ It is its own target, so its scratch clone is itself."
   (let* ((use (or (loop for o in options when (and (consp o) (eq (car o) :use))
                           append (remove nil (mapcar #'loaded-package (cdr o))))
                   (list (find-package :cl))))
-         (p (make-package (format nil "SLYNK-FLYMAKE-SCRATCH-~D" (incf *scratch-counter*)) :use use)))
+         (p (make-package (format nil "SLYNK-FLYMAKE-SCRATCH-~D" (incf *scratch-counter*)) :use '())))
+    ;; In DEFPACKAGE's order: shadowing comes before :USE, and settles its conflicts.
+    (dolist (o options)
+      (when (consp o)
+        (as-written
+         (case (car o)
+           (:shadow (dolist (n (cdr o)) (shadow (string n) p)))
+           (:shadowing-import-from
+            (let ((from (loaded-package (second o))))
+              (dolist (n (cddr o))
+                (let ((s (and from (find-symbol (string n) from))))
+                  ;; Not loaded: at least it isn't the symbol of a used package.
+                  (if s (shadowing-import (list s) p) (shadow (string n) p))))))))))
+    (use-package use p)
     (setf (gethash p *defpackage-names*) (string-upcase name)
           (gethash p *incomplete*)
           (list :uses (some (lambda (name) (not (assoc name *defpackages* :test #'string=)))
@@ -333,11 +348,6 @@ It is its own target, so its scratch clone is itself."
       (when (consp o)
         (ignore-errors
          (case (car o)
-           (:shadow (dolist (n (cdr o)) (shadow (string n) p)))
-           (:shadowing-import-from
-            (let ((from (loaded-package (second o))))
-              (when from (dolist (n (cddr o))
-                           (let ((s (find-symbol (string n) from))) (when s (shadowing-import (list s) p)))))))
            (:import-from
             (let ((from (loaded-package (second o))))
               (when from (dolist (n (cddr o))
@@ -542,6 +552,18 @@ NIL too when named-readtables isn't loaded: we never load it ourselves."
                    (:accessor (add-fun ctx v '(x) :method t :kind :class)
                     (add-fun ctx `(setf ,v) '(v x) :method t :kind :class))))))))
 
+(defun expand-user-macro (form)
+  "Expand FORM once if it calls a macro from the image that isn't one of CL's.
+Returns (values expansion expanded-p); not expanded if the macro fails."
+  (let ((name (car form)))
+    (when (and (symbolp name) (macro-function name)
+               (not (eq (symbol-package name) (find-package '#:cl)))
+               (not (member name *opaque-macros*)))
+      (handler-bind ((warning #'muffle-warning))
+        (let ((*error-output* (make-broadcast-stream))
+              (*standard-output* (make-broadcast-stream)))
+          (ignore-errors (macroexpand-1 form)))))))
+
 (defun collect-form (ctx form)
   (when (consp form)
     (ignore-errors
@@ -570,7 +592,10 @@ NIL too when named-readtables isn't loaded: we never load it ourselves."
                                  (unless (eq (variable-kind n) :special)
                                    (pushnew n (ctx-specials ctx)))))
                       ((ftype type optimize)
-                       (push spec (ctx-declares ctx)))))))))))
+                       (push spec (ctx-declares ctx)))))))
+       ;; A macro that defines things, such as one that expands to a DEFSTRUCT.
+       (t (multiple-value-bind (expansion expanded) (expand-user-macro form)
+            (when expanded (collect-form ctx expansion))))))))
 
 (defun collect-definitions (tls)
   (let ((ctx (make-ctx)))
@@ -594,6 +619,8 @@ NIL too when named-readtables isn't loaded: we never load it ourselves."
   (let ((seen (make-hash-table :test 'eq)))
     (labels ((walk (x)
                (cond ((symbolp x) (setf (gethash x table) t))
+                     ;; SBCL reads the , in a backquote as an object, not a list.
+                     ((comma-p x) (walk (comma-expr x)))
                      ((consp x) (unless (gethash x seen)
                                   (setf (gethash x seen) t)
                                   (walk (car x)) (walk (cdr x)))))))
