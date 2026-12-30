@@ -142,8 +142,9 @@ SLY's REPL, or from a buffer) can change it.  nil leaves that to the next
 edit.  Compiling a file or a function always rechecks."
   :type 'boolean)
 
-(defcustom sly-flymake-portable-directory nil
-  "Root of a cl-types checkout, the portable type checker, or nil.
+(defcustom sly-flymake-portable-directory
+  (expand-file-name "cl-types/" sly-flymake--dir)
+  "Root of cl-types, the portable type checker, or nil.
 When set, a Lisp other than SBCL is checked with cl-types, and so is an
 SBCL whose own check fails.  Its replies have the same shape, so the
 diagnostics, hints and signal commands all work.  cl-types needs

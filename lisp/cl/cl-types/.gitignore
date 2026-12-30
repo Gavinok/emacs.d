@@ -1,0 +1,4 @@
+*.fasl
+*.lx64fsl
+*.elc
+test/out/

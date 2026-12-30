@@ -1,0 +1,13 @@
+diff --git a/host.lisp b/host.lisp
+index 8abf53b..1e73205 100644
+--- a/host.lisp
++++ b/host.lisp
+@@ -75,7 +75,7 @@
+         :with range-start := nil
+         :with range-end := nil
+         :for i :from start :below end
+-        :do (if (funcall predicate (code-char i))
++        :do (if (let ((c (code-char i))) (and c (funcall predicate c)))
+                 (if inside-range-p
+                     (incf range-end)
+                     (setq range-start i

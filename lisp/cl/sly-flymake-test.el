@@ -481,9 +481,10 @@ WRAPPER, a format string with one ~A, wraps the printed form."
     ;; Unknown entry point (e.g. a stale Lisp side).
     (let ((r (sly-flymake-test--run-in-sbcl (sly-flymake--remote-call "NO-SUCH-FUNCTION"))))
       (should (string-match-p "no function NO-SUCH-FUNCTION" (plist-get r :failed))))
-    ;; Not SBCL: refuse before loading anything.
+    ;; Not SBCL, and cl-types turned off: refuse before loading anything.
     (let ((r (sly-flymake-test--run-in-sbcl
-              (sly-flymake--remote-call "CHECK-BUFFER" "(foo)" "CL-USER")
+              (let ((sly-flymake-portable-directory nil))
+                (sly-flymake--remote-call "CHECK-BUFFER" "(foo)" "CL-USER"))
               "(cl:let ((cl:*features* (cl:remove :sbcl cl:*features*))) ~A)")))
       (should (string-match-p "needs SBCL" (plist-get r :failed))))
     ;; Stack exhaustion is a STORAGE-CONDITION, not an ERROR: still caught.
